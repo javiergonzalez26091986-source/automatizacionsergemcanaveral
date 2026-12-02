@@ -10,7 +10,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, CONEXIÓN GOOGLE SHEETS Y REGLAS DE NEGOCIO
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.0_produccion_gsheets"
+SCHEMA_VERSION = "v3.1_produccion_completa"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 # Festivos oficiales en Colombia (2026)
@@ -19,13 +19,6 @@ FESTIVOS_COLOMBIA = {
     "2026-05-01", "2026-05-18", "2026-06-08", "2026-06-15", "2026-06-29",
     "2026-07-20", "2026-08-07", "2026-08-17", "2026-10-12", "2026-11-02",
     "2026-11-16", "2026-12-08", "2026-12-25",
-}
-
-# Credenciales administrativas y de supervisión
-CREDENCIALES_ADMIN = {
-    "admin_sergem": {"usuario": "admin", "clave": "sergem2026", "nombre": "Administración SERGEM"},
-    "encargado_punto": {"usuario": "supervisor", "clave": "punto2026", "nombre": "Encargado de Punto"},
-    "auditor_canaveral": {"usuario": "fabian", "clave": "canaveral2026", "nombre": "Auditoría Cañaveral (Sr. Fabián)"},
 }
 
 COLS_PERSONAL = [
@@ -48,6 +41,9 @@ COLS_PREFACTURA = [
     "Días Dom/Fest", "Horas Dom/Fest", "Valor Liquidado ($)",
     "Observación Cañaveral (Fabián)", "Respuesta / Ajuste SERGEM", "Estado Auditoría",
 ]
+COLS_USUARIOS_ADMIN = [
+    "ID_Admin", "Rol", "Usuario", "Clave", "Nombre_Mostrar", "Sede_Asignada", "Estado",
+]
 
 DATOS_RESPALDO_TARIFAS = [
     {"Sede": "Cali Norte", "Vehículo": "Moto", "Tarifa Día ($)": 138000, "Valor Hora Extra ($)": 11500, "Tarifa Fija Dom/Fest ($)": 165000, "Valor Hora Recargo Dom/Fest ($)": 14500},
@@ -60,6 +56,12 @@ DATOS_RESPALDO_TARIFAS = [
     {"Sede": "Jamundí", "Vehículo": "Moto", "Tarifa Día ($)": 146000, "Valor Hora Extra ($)": 12200, "Tarifa Fija Dom/Fest ($)": 175000, "Valor Hora Recargo Dom/Fest ($)": 15300},
     {"Sede": "Tuluá", "Vehículo": "Camioneta", "Tarifa Día ($)": 282000, "Valor Hora Extra ($)": 21400, "Tarifa Fija Dom/Fest ($)": 330000, "Valor Hora Recargo Dom/Fest ($)": 26800},
     {"Sede": "Buga", "Vehículo": "Moto", "Tarifa Día ($)": 149000, "Valor Hora Extra ($)": 12500, "Tarifa Fija Dom/Fest ($)": 178000, "Valor Hora Recargo Dom/Fest ($)": 15600},
+]
+
+RESPALDO_USUARIOS_ADMIN = [
+    {"ID_Admin": "ADM-01", "Rol": "admin_sergem", "Usuario": "admin", "Clave": "sergem2026", "Nombre_Mostrar": "Administración SERGEM", "Sede_Asignada": "Todas", "Estado": "Activo"},
+    {"ID_Admin": "ADM-02", "Rol": "encargado_punto", "Usuario": "supervisor", "Clave": "punto2026", "Nombre_Mostrar": "Encargado de Punto", "Sede_Asignada": "Todas", "Estado": "Activo"},
+    {"ID_Admin": "ADM-03", "Rol": "auditor_canaveral", "Usuario": "fabian", "Clave": "canaveral2026", "Nombre_Mostrar": "Auditoría Cañaveral (Sr. Fabián)", "Sede_Asignada": "Todas", "Estado": "Activo"},
 ]
 
 DIAS_SEMANA_ES = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
@@ -293,6 +295,18 @@ def normalizar_df_prefactura(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def normalizar_df_usuarios_admin(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return pd.DataFrame(RESPALDO_USUARIOS_ADMIN)
+    for col in COLS_USUARIOS_ADMIN:
+        if col not in df.columns:
+            df[col] = ""
+    df = df[COLS_USUARIOS_ADMIN].copy()
+    for col in COLS_USUARIOS_ADMIN:
+        df[col] = df[col].apply(_limpiar_texto_id)
+    return df
+
+
 def leer_hoja_nube(nombre_hoja: str) -> tuple[bool, pd.DataFrame, str]:
     if not APPS_SCRIPT_URL:
         return False, pd.DataFrame(), "APPS_SCRIPT_URL no configurada en Secrets."
@@ -354,6 +368,7 @@ def sincronizar_todo_desde_nube(mostrar_toast: bool = False):
     ok_t, df_t, _ = leer_hoja_nube("Tarifas")
     ok_r, df_r, _ = leer_hoja_nube("Registros_Diarios")
     ok_f, df_f, _ = leer_hoja_nube("Prefactura")
+    ok_u, df_u, _ = leer_hoja_nube("Usuarios_Admin")
 
     if ok_p:
         st.session_state.personal = normalizar_df_personal(df_p)
@@ -379,6 +394,11 @@ def sincronizar_todo_desde_nube(mostrar_toast: bool = False):
         st.session_state.prefactura_q1 = normalizar_df_prefactura(df_f)
     elif "prefactura_q1" not in st.session_state:
         st.session_state.prefactura_q1 = pd.DataFrame(columns=COLS_PREFACTURA)
+
+    if ok_u and not df_u.empty:
+        st.session_state.usuarios_admin = normalizar_df_usuarios_admin(df_u)
+    elif "usuarios_admin" not in st.session_state:
+        st.session_state.usuarios_admin = pd.DataFrame(RESPALDO_USUARIOS_ADMIN)
 
     st.session_state.ultima_sincro = datetime.now().strftime("%H:%M:%S")
     if mostrar_toast and ok_p:
@@ -437,14 +457,20 @@ def init_state():
     if st.session_state.get("schema_version") != SCHEMA_VERSION:
         for k in [
             "auth", "jornada_base", "tarifas", "personal",
-            "registros_diarios", "prefactura_q1", "nube_cargada",
+            "registros_diarios", "prefactura_q1", "usuarios_admin", "nube_cargada",
         ]:
             if k in st.session_state:
                 del st.session_state[k]
         st.session_state.schema_version = SCHEMA_VERSION
 
     if "auth" not in st.session_state:
-        st.session_state.auth = {"autenticado": False, "rol": None, "nombre": None, "cedula": None}
+        st.session_state.auth = {
+            "autenticado": False,
+            "rol": None,
+            "nombre": None,
+            "cedula": None,
+            "sede_asignada": "Todas",
+        }
 
     if "jornada_base" not in st.session_state:
         st.session_state.jornada_base = 8.0
@@ -527,7 +553,6 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
             round((dias_ord * t_dia) + (dias_df * t_df_dia) + (he_total * t_he) + (horas_df * t_df_hora))
         )
 
-        # Preservar observaciones/glosas previas si ya existía esa fila en Prefactura
         obs_fabian = ""
         resp_sergem = "Liquidado automáticamente desde marcaciones aprobadas."
         est_aud = "Pendiente"
@@ -646,7 +671,7 @@ def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFram
 
 
 # ==============================================================================
-# 6. PANTALLA DE INICIO DE SESIÓN (PRODUCCIÓN)
+# 6. PANTALLA DE INICIO DE SESIÓN (4 PERFILES DESDE GOOGLE SHEETS)
 # ==============================================================================
 def render_login():
     st.markdown(
@@ -702,32 +727,42 @@ def render_login():
                             "rol": "trabajador",
                             "nombre": match.iloc[0]["Nombre Completo"],
                             "cedula": match.iloc[0]["Cédula"],
+                            "sede_asignada": match.iloc[0]["Sede"],
                         }
                         st.rerun()
 
         else:
-            mapa_cred = {
-                "📋 Encargado de Punto (Validación Diaria)": ("encargado_punto", CREDENCIALES_ADMIN["encargado_punto"]),
-                "🔐 Administración SERGEM (Contraseña Maestra)": ("admin_sergem", CREDENCIALES_ADMIN["admin_sergem"]),
-                "👨‍💼 Auditoría Cañaveral (Sr. Fabián)": ("auditor_canaveral", CREDENCIALES_ADMIN["auditor_canaveral"]),
+            mapa_roles = {
+                "📋 Encargado de Punto (Validación Diaria)": "encargado_punto",
+                "🔐 Administración SERGEM (Contraseña Maestra)": "admin_sergem",
+                "👨‍💼 Auditoría Cañaveral (Sr. Fabián)": "auditor_canaveral",
             }
-            rol_key, datos_cred = mapa_cred[perfil_login]
+            rol_key = mapa_roles[perfil_login]
 
             with st.form("login_admin"):
                 user_in = st.text_input("Usuario:", placeholder="Digita tu usuario")
                 pass_in = st.text_input("Contraseña:", type="password", placeholder="Digita tu contraseña")
                 if st.form_submit_button("Ingresar al Panel", use_container_width=True, type="primary"):
-                    if user_in.strip() == datos_cred["usuario"] and pass_in.strip() == datos_cred["clave"]:
-                        sincronizar_todo_desde_nube(mostrar_toast=False)
+                    sincronizar_todo_desde_nube(mostrar_toast=False)
+                    df_u = st.session_state.usuarios_admin
+                    match_u = df_u[
+                        (df_u["Rol"] == rol_key)
+                        & (df_u["Usuario"].str.lower() == user_in.strip().lower())
+                        & (df_u["Clave"] == pass_in.strip())
+                    ]
+                    if match_u.empty:
+                        st.error("Usuario o contraseña incorrectos para el perfil seleccionado.")
+                    elif match_u.iloc[0]["Estado"] != "Activo":
+                        st.warning("Este usuario administrativo se encuentra Inactivo.")
+                    else:
                         st.session_state.auth = {
                             "autenticado": True,
                             "rol": rol_key,
-                            "nombre": datos_cred["nombre"],
+                            "nombre": match_u.iloc[0]["Nombre_Mostrar"],
                             "cedula": None,
+                            "sede_asignada": match_u.iloc[0]["Sede_Asignada"] or "Todas",
                         }
                         st.rerun()
-                    else:
-                        st.error("Usuario o contraseña incorrectos.")
 
 
 # ==============================================================================
@@ -878,14 +913,26 @@ def render_vista_trabajador():
 # 8. MÓDULO ENCARGADO DE PUNTO: VALIDACIÓN DE MARCACIONES DIARIAS
 # ==============================================================================
 def render_vista_encargado_punto():
+    sede_asignada = st.session_state.auth.get("sede_asignada", "Todas")
+    etiqueta_sede = f" (Sede: {sede_asignada})" if sede_asignada and sede_asignada != "Todas" else " (Todas las sedes)"
+
     st.markdown(
-        '<div class="role-strip">📋 <b>Panel Encargado de Punto</b> — Revisa las marcaciones enviadas por los trabajadores y aprueba los turnos antes de pasar a prefacturación.</div>',
+        f'<div class="role-strip">📋 <b>Panel Encargado de Punto{etiqueta_sede}</b> — Revisa las marcaciones enviadas por los trabajadores y aprueba los turnos antes de pasar a prefacturación.</div>',
         unsafe_allow_html=True,
     )
 
-    df_reg = st.session_state.registros_diarios
-    pendientes = df_reg[df_reg["Validación"] == "Pendiente Aprobación"] if not df_reg.empty else pd.DataFrame()
-    aprobados = df_reg[df_reg["Validación"] == "Aprobado"] if not df_reg.empty else pd.DataFrame()
+    df_reg_completo = st.session_state.registros_diarios
+    if df_reg_completo.empty:
+        st.info("No hay marcaciones registradas todavía.")
+        return
+
+    if sede_asignada and sede_asignada != "Todas":
+        df_reg = df_reg_completo[df_reg_completo["Sede"] == sede_asignada].copy()
+    else:
+        df_reg = df_reg_completo.copy()
+
+    pendientes = df_reg[df_reg["Validación"] == "Pendiente Aprobación"]
+    aprobados = df_reg[df_reg["Validación"] == "Aprobado"]
 
     m1, m2, m3 = st.columns(3)
     m1.metric("⏳ Pendientes por Aprobar", f"{len(pendientes)} registros")
@@ -894,10 +941,6 @@ def render_vista_encargado_punto():
 
     st.subheader("✅ Bandeja de Validación Diaria")
     st.caption("Cambia el estado en la columna **Validación** a *Aprobado* o *Rechazado* y guarda en Google Sheets.")
-
-    if df_reg.empty:
-        st.info("No hay marcaciones registradas todavía.")
-        return
 
     edit_reg = st.data_editor(
         df_reg,
@@ -922,14 +965,20 @@ def render_vista_encargado_punto():
     )
 
     if st.button("💾 Confirmar y Guardar Validaciones en la Nube", type="primary"):
+        df_maestro_upd = st.session_state.registros_diarios.copy()
+        for _, fila_ed in edit_reg.iterrows():
+            mask = df_maestro_upd["ID_Reg"] == fila_ed["ID_Reg"]
+            df_maestro_upd.loc[mask, "Validación"] = fila_ed["Validación"]
+            df_maestro_upd.loc[mask, "Observación / Soporte"] = fila_ed["Observación / Soporte"]
+
         with st.spinner("Actualizando validaciones en Google Sheets..."):
             res = reemplazar_hoja_nube(
                 "Registros_Diarios",
-                edit_reg,
+                df_maestro_upd,
                 usuario=st.session_state.auth["nombre"],
             )
         if res.get("ok"):
-            st.session_state.registros_diarios = edit_reg.copy()
+            st.session_state.registros_diarios = df_maestro_upd
             st.success("✅ Validaciones guardadas en Google Sheets.")
         else:
             st.error(f"Error al guardar validaciones: {res.get('error')}")
@@ -1108,7 +1157,7 @@ def render_tab_estadisticas_dias():
 
 
 def render_tab_personal():
-    st.subheader("👥 Gestión Dinámica de Personal y Accesos (PIN)")
+    st.subheader("👥 Gestión Dinámica de Personal Operativo (PIN)")
     st.caption(
         "Cada cambio se guarda automáticamente en la pestaña **Personal** de Google Sheets. "
         "Los retiros con fecha de corte conservan intactos los registros históricos."
@@ -1138,7 +1187,7 @@ def render_tab_personal():
                         if not df_actual.empty and ced_limpia in df_actual["Cédula"].values:
                             st.error("Ya existe un colaborador con esa cédula en la base maestra.")
                         else:
-                            pin_final = pin_in.strip() if pin_in.strip() else ced_limpia[-4:]
+                            pin_final = pin_in.strip().zfill(4) if pin_in.strip() else ced_limpia[-4:]
                             nuevo_id = f"SG-{101 + len(df_actual)}"
                             nueva_fila = {
                                 "ID": nuevo_id,
@@ -1196,8 +1245,54 @@ def render_tab_personal():
                         else:
                             st.error(f"Error al actualizar retiro: {res.get('error')}")
 
-    st.markdown("**Base Maestra Actualizada (Sincronizada con Google Sheets):**")
+    st.markdown("**Base Maestra de Mensajeros (Sincronizada con Google Sheets):**")
     st.dataframe(st.session_state.personal, use_container_width=True, hide_index=True)
+
+    st.divider()
+    st.subheader("🔑 Usuarios Administrativos, Encargados de Punto y Auditoría")
+    st.caption(
+        "Gestiona desde aquí los accesos y contraseñas de Administración SERGEM, Encargados de Punto "
+        "(puedes asignarlos a una sede específica o a 'Todas') y Auditoría Cañaveral."
+    )
+
+    edit_admins = st.data_editor(
+        st.session_state.usuarios_admin,
+        use_container_width=True,
+        hide_index=True,
+        num_rows="dynamic",
+        column_config={
+            "Rol": st.column_config.SelectboxColumn(
+                "Rol",
+                options=["admin_sergem", "encargado_punto", "auditor_canaveral"],
+                required=True,
+            ),
+            "Sede_Asignada": st.column_config.SelectboxColumn(
+                "Sede_Asignada",
+                options=["Todas"] + sedes_opciones,
+                required=True,
+            ),
+            "Estado": st.column_config.SelectboxColumn(
+                "Estado",
+                options=["Activo", "Inactivo"],
+                required=True,
+            ),
+        },
+        key="editor_usuarios_admin",
+    )
+
+    if st.button("💾 Guardar Usuarios Administrativos en Google Sheets", type="primary"):
+        df_adm_clean = normalizar_df_usuarios_admin(edit_admins)
+        with st.spinner("Guardando usuarios administrativos..."):
+            res = reemplazar_hoja_nube(
+                "Usuarios_Admin",
+                df_adm_clean,
+                usuario=st.session_state.auth["nombre"],
+            )
+        if res.get("ok"):
+            st.session_state.usuarios_admin = df_adm_clean
+            st.success("✅ Usuarios administrativos actualizados en Google Sheets.")
+        else:
+            st.error(f"Error al guardar usuarios administrativos: {res.get('error')}")
 
 
 def render_tab_tarifas():
@@ -1255,7 +1350,7 @@ def render_tab_digitacion_rapida():
 
     df_p = st.session_state.personal
     if df_p.empty:
-        st.warning("Primero registra trabajadores en la pestaña Personal.")
+        st.warning("Primero registra trabajadores en la pestaña Personal y Usuarios.")
         return
 
     opciones_pers = {
@@ -1334,7 +1429,13 @@ else:
             sincronizar_todo_desde_nube(mostrar_toast=True)
             st.rerun()
         if c_sb2.button("🚪 Salir", use_container_width=True):
-            st.session_state.auth = {"autenticado": False, "rol": None, "nombre": None, "cedula": None}
+            st.session_state.auth = {
+                "autenticado": False,
+                "rol": None,
+                "nombre": None,
+                "cedula": None,
+                "sede_asignada": "Todas",
+            }
             st.rerun()
 
         if st.session_state.get("nube_conectada"):
@@ -1375,7 +1476,7 @@ else:
 
     elif rol_actual == "admin_sergem":
         st.markdown(
-            '<div class="role-strip">🔐 <b>Panel Administración SERGEM</b> — Control total de prefacturación, validación de turnos, digitación rápida, personal dinámico y tarifas.</div>',
+            '<div class="role-strip">🔐 <b>Panel Administración SERGEM</b> — Control total de prefacturación, validación de turnos, digitación rápida, personal, usuarios y tarifas.</div>',
             unsafe_allow_html=True,
         )
         render_kpis_gerenciales()
@@ -1386,7 +1487,7 @@ else:
                 "✅ 2. Marcaciones Diarias",
                 "⚡ 3. Digitación Rápida",
                 "📈 4. Estadística por Día",
-                "👥 5. Personal y PIN",
+                "👥 5. Personal y Usuarios",
                 "💲 6. Tarifas y Jornada",
             ]
         )
