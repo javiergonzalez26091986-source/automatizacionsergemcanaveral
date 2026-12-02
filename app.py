@@ -12,7 +12,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, RUTAS DE BRANDING Y REGLAS DE NEGOCIO
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.4_branding_logos_sergem_canaveral"
+SCHEMA_VERSION = "v3.5_header_limpio_sin_div"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -178,17 +178,18 @@ st.markdown(
         display: flex;
         align-items: center;
         justify-content: center;
-        min-width: 150px;
+        min-width: 165px;
     }
     .corp-logo-box img.logo-sergem {
-        max-height: 62px;
+        max-height: 64px;
         width: auto;
         object-fit: contain;
     }
     .corp-logo-box img.logo-canaveral {
-        max-height: 70px;
+        max-height: 92px;
         width: auto;
         object-fit: contain;
+        transform: scale(1.15);
     }
     .corp-center-title {
         flex: 1;
@@ -360,25 +361,23 @@ def render_encabezado_corporativo(mostrar_badges: bool = True):
             '</div>'
         )
 
-    st.markdown(
-        f"""
-        <div class="corp-header-wrapper">
-            <div class="corp-logos-bar">
-                <div class="corp-logo-box">{html_logo_izq}</div>
-                <div class="corp-center-title">
-                    <div class="alianza-tag">Operación Logística &bull; SERGEM &amp; Cañaveral</div>
-                    <h2>Sistema de Control Horario, Rotación y Prefacturación</h2>
-                </div>
-                <div class="corp-logo-box">{html_logo_der}</div>
-            </div>
-            <div class="corp-sub-banner">
-                <p>Marcación diaria en campo, validación por punto, calendario automático de festivos y conciliación quincenal.</p>
-                {badges_html}
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
+    html_banner = (
+        '<div class="corp-header-wrapper">'
+        '<div class="corp-logos-bar">'
+        f'<div class="corp-logo-box">{html_logo_izq}</div>'
+        '<div class="corp-center-title">'
+        '<div class="alianza-tag">Operación Logística &bull; SERGEM &amp; Cañaveral</div>'
+        '<h2>Sistema de Control Horario, Rotación y Prefacturación</h2>'
+        '</div>'
+        f'<div class="corp-logo-box">{html_logo_der}</div>'
+        '</div>'
+        '<div class="corp-sub-banner">'
+        '<p>Marcación diaria en campo, validación por punto, calendario automático de festivos y conciliación quincenal.</p>'
+        f'{badges_html}'
+        '</div>'
+        '</div>'
     )
+    st.markdown(html_banner, unsafe_allow_html=True)
 
 
 # ==============================================================================
