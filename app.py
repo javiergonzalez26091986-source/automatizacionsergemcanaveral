@@ -10,7 +10,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, CONEXIÓN GOOGLE SHEETS Y REGLAS DE NEGOCIO
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.2_produccion_white_label"
+SCHEMA_VERSION = "v3.3_actualizacion_visual_inmediata"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 # Festivos oficiales en Colombia (2026)
@@ -58,11 +58,8 @@ DATOS_RESPALDO_TARIFAS = [
     {"Sede": "Buga", "Vehículo": "Moto", "Tarifa Día ($)": 149000, "Valor Hora Extra ($)": 12500, "Tarifa Fija Dom/Fest ($)": 178000, "Valor Hora Recargo Dom/Fest ($)": 15600},
 ]
 
-RESPALDO_USUARIOS_ADMIN = [
-    {"ID_Admin": "ADM-01", "Rol": "admin_sergem", "Usuario": "admin", "Clave": "sergem2026", "Nombre_Mostrar": "Administración SERGEM", "Sede_Asignada": "Todas", "Estado": "Activo"},
-    {"ID_Admin": "ADM-02", "Rol": "encargado_punto", "Usuario": "supervisor", "Clave": "punto2026", "Nombre_Mostrar": "Encargado de Punto", "Sede_Asignada": "Todas", "Estado": "Activo"},
-    {"ID_Admin": "ADM-03", "Rol": "auditor_canaveral", "Usuario": "fabian", "Clave": "canaveral2026", "Nombre_Mostrar": "Auditoría Cañaveral (Sr. Fabián)", "Sede_Asignada": "Todas", "Estado": "Activo"},
-]
+# Vacío en código público: las credenciales reales viven en la pestaña Usuarios_Admin de Google Sheets
+RESPALDO_USUARIOS_ADMIN = []
 
 DIAS_SEMANA_ES = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
 
@@ -99,7 +96,6 @@ st.markdown(
         display: none !important;
         visibility: hidden !important;
     }
-    /* Asegurar que el botón de expandir/colapsar sidebar siga accesible si se requiere */
     button[data-testid="stSidebarCollapseButton"],
     div[data-testid="collapsedControl"] {
         visibility: visible !important;
@@ -344,7 +340,7 @@ def normalizar_df_prefactura(df: pd.DataFrame) -> pd.DataFrame:
 
 def normalizar_df_usuarios_admin(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty:
-        return pd.DataFrame(RESPALDO_USUARIOS_ADMIN)
+        return pd.DataFrame(columns=COLS_USUARIOS_ADMIN)
     for col in COLS_USUARIOS_ADMIN:
         if col not in df.columns:
             df[col] = ""
@@ -442,14 +438,27 @@ def sincronizar_todo_desde_nube(mostrar_toast: bool = False):
     elif "prefactura_q1" not in st.session_state:
         st.session_state.prefactura_q1 = pd.DataFrame(columns=COLS_PREFACTURA)
 
-    if ok_u and not df_u.empty:
+    if ok_u:
         st.session_state.usuarios_admin = normalizar_df_usuarios_admin(df_u)
     elif "usuarios_admin" not in st.session_state:
-        st.session_state.usuarios_admin = pd.DataFrame(RESPALDO_USUARIOS_ADMIN)
+        st.session_state.usuarios_admin = pd.DataFrame(columns=COLS_USUARIOS_ADMIN)
 
+    st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
     st.session_state.ultima_sincro = datetime.now().strftime("%H:%M:%S")
     if mostrar_toast and ok_p:
         st.toast("Datos sincronizados con Google Sheets.", icon="☁️")
+
+
+def mostrar_aviso_pendiente():
+    aviso = st.session_state.pop("flash_msg", None)
+    if aviso:
+        nivel, texto = aviso
+        if nivel == "success":
+            st.success(texto)
+        elif nivel == "warning":
+            st.warning(texto)
+        elif nivel == "error":
+            st.error(texto)
 
 
 # ==============================================================================
@@ -504,11 +513,15 @@ def init_state():
     if st.session_state.get("schema_version") != SCHEMA_VERSION:
         for k in [
             "auth", "jornada_base", "tarifas", "personal",
-            "registros_diarios", "prefactura_q1", "usuarios_admin", "nube_cargada",
+            "registros_diarios", "prefactura_q1", "usuarios_admin",
+            "nube_cargada", "ed_ver", "flash_msg",
         ]:
             if k in st.session_state:
                 del st.session_state[k]
         st.session_state.schema_version = SCHEMA_VERSION
+
+    if "ed_ver" not in st.session_state:
+        st.session_state.ed_ver = 0
 
     if "auth" not in st.session_state:
         st.session_state.auth = {
@@ -864,7 +877,10 @@ def dialogo_confirmar_turno(registro_pendiente: dict):
         )
         if res.get("ok"):
             sincronizar_todo_desde_nube(mostrar_toast=False)
-            st.session_state["turno_guardado_ok"] = True
+            st.session_state["flash_msg"] = (
+                "success",
+                "✅ Marcación guardada correctamente. Queda pendiente de aprobación del encargado de punto.",
+            )
             st.session_state["obs_trabajador_input"] = ""
             st.rerun()
         else:
@@ -884,8 +900,7 @@ def render_vista_trabajador():
         return
     info_usr = match_usr.iloc[0]
 
-    if st.session_state.pop("turno_guardado_ok", False):
-        st.success("✅ Marcación guardada en la nube correctamente. Queda pendiente de aprobación del encargado de punto.")
+    mostrar_aviso_pendiente()
 
     st.markdown(
         f'<div class="role-strip">👷 <b>Bienvenido, {info_usr["Nombre Completo"]}</b> | '
@@ -980,18 +995,20 @@ def render_vista_trabajador():
 
 
 # ==============================================================================
-# 8. MÓDULO ENCARGADO DE PUNTO: VALIDACIÓN DE MARCACIONES DIARIAS
+# 8. MÓDULO ENCARGADO DE PUNTO: VALIDACIÓN DE MARCACIONES DIARIAS (EN LÍNEA)
 # ==============================================================================
 def render_vista_encargado_punto():
     sede_asignada = st.session_state.auth.get("sede_asignada", "Todas")
     etiqueta_sede = f" (Sede: {sede_asignada})" if sede_asignada and sede_asignada != "Todas" else " (Todas las sedes)"
+
+    mostrar_aviso_pendiente()
 
     st.markdown(
         f'<div class="role-strip">📋 <b>Panel Encargado de Punto{etiqueta_sede}</b> — Revisa las marcaciones enviadas por los trabajadores y aprueba los turnos antes de pasar a prefacturación.</div>',
         unsafe_allow_html=True,
     )
 
-    df_reg_completo = st.session_state.registros_diarios
+    df_reg_completo = normalizar_df_registros(st.session_state.registros_diarios)
     if df_reg_completo.empty:
         st.info("No hay marcaciones registradas todavía.")
         return
@@ -1012,6 +1029,7 @@ def render_vista_encargado_punto():
     st.subheader("✅ Bandeja de Validación Diaria")
     st.caption("Cambia el estado en la columna **Validación** a *Aprobado* o *Rechazado* y guarda los cambios.")
 
+    ed_ver = st.session_state.get("ed_ver", 0)
     edit_reg = st.data_editor(
         df_reg,
         use_container_width=True,
@@ -1031,11 +1049,11 @@ def render_vista_encargado_punto():
             "Mensajero", "Vehículo", "Ingreso", "Salida Almuerzo", "Regreso Almuerzo",
             "Salida Turno", "Horas Netas", "Horas Extras", "Horas Dom/Fest", "Registrado_En",
         ],
-        key="editor_validacion_punto",
+        key=f"editor_validacion_punto_{ed_ver}",
     )
 
     if st.button("💾 Confirmar y Guardar Validaciones", type="primary"):
-        df_maestro_upd = st.session_state.registros_diarios.copy()
+        df_maestro_upd = normalizar_df_registros(st.session_state.registros_diarios.copy())
         for _, fila_ed in edit_reg.iterrows():
             mask = df_maestro_upd["ID_Reg"] == fila_ed["ID_Reg"]
             df_maestro_upd.loc[mask, "Validación"] = fila_ed["Validación"]
@@ -1043,7 +1061,7 @@ def render_vista_encargado_punto():
 
         aviso = st.empty()
         aviso.markdown(
-            '<div class="login-loading-box">⏳ Guardando validaciones, por favor espere...</div>',
+            '<div class="login-loading-box">⏳ Guardando validaciones y actualizando tablero, por favor espere...</div>',
             unsafe_allow_html=True,
         )
         res = reemplazar_hoja_nube(
@@ -1054,7 +1072,10 @@ def render_vista_encargado_punto():
         aviso.empty()
         if res.get("ok"):
             st.session_state.registros_diarios = df_maestro_upd
-            st.success("✅ Validaciones guardadas correctamente.")
+            st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
+            st.session_state.ultima_sincro = datetime.now().strftime("%H:%M:%S")
+            st.session_state["flash_msg"] = ("success", "✅ Validaciones guardadas y tablero actualizado en línea.")
+            st.rerun()
         else:
             st.error(f"Error al guardar validaciones: {res.get('error')}")
 
@@ -1079,6 +1100,7 @@ def render_kpis_gerenciales():
 
 
 def render_tab_prefactura(modo_auditor=False):
+    mostrar_aviso_pendiente()
     df_pref = st.session_state.prefactura_q1
 
     col_f1, col_f2, col_f3 = st.columns([1.1, 1.1, 2.0])
@@ -1112,8 +1134,10 @@ def render_tab_prefactura(modo_auditor=False):
                     )
                     aviso.empty()
                     if res.get("ok"):
-                        st.session_state.prefactura_q1 = df_nuevos.copy()
-                        st.success("✅ Prefactura recalculada desde marcaciones aprobadas.")
+                        st.session_state.prefactura_q1 = normalizar_df_prefactura(df_nuevos.copy())
+                        st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
+                        st.session_state.ultima_sincro = datetime.now().strftime("%H:%M:%S")
+                        st.session_state["flash_msg"] = ("success", "✅ Prefactura recalculada y actualizada en línea.")
                         st.rerun()
                     else:
                         st.error(f"Error al guardar Prefactura: {res.get('error')}")
@@ -1140,6 +1164,7 @@ def render_tab_prefactura(modo_auditor=False):
     else:
         disabled_cols.append("Observación Cañaveral (Fabián)")
 
+    ed_ver = st.session_state.get("ed_ver", 0)
     edited_df = st.data_editor(
         df_view,
         use_container_width=True,
@@ -1158,13 +1183,13 @@ def render_tab_prefactura(modo_auditor=False):
             "Respuesta / Ajuste SERGEM": st.column_config.TextColumn(width="large"),
         },
         disabled=disabled_cols,
-        key=f"ed_pref_{modo_auditor}",
+        key=f"ed_pref_{modo_auditor}_{ed_ver}",
     )
 
     c_save, c_dl, c_info = st.columns([1.2, 1.3, 2.0])
     with c_save:
         if st.button("💾 Guardar Glosas / Auditoría", type="primary", use_container_width=True, key=f"sv_pf_{modo_auditor}"):
-            df_actualizado = st.session_state.prefactura_q1.copy()
+            df_actualizado = normalizar_df_prefactura(st.session_state.prefactura_q1.copy())
             for _, fila_ed in edited_df.iterrows():
                 mask = (df_actualizado["Quincena"] == fila_ed["Quincena"]) & (
                     df_actualizado["Cédula"] == fila_ed["Cédula"]
@@ -1175,7 +1200,7 @@ def render_tab_prefactura(modo_auditor=False):
 
             aviso = st.empty()
             aviso.markdown(
-                '<div class="login-loading-box">⏳ Guardando cambios de auditoría, por favor espere...</div>',
+                '<div class="login-loading-box">⏳ Guardando cambios de auditoría y actualizando indicadores, por favor espere...</div>',
                 unsafe_allow_html=True,
             )
             res = reemplazar_hoja_nube(
@@ -1186,7 +1211,10 @@ def render_tab_prefactura(modo_auditor=False):
             aviso.empty()
             if res.get("ok"):
                 st.session_state.prefactura_q1 = df_actualizado
-                st.success("✅ Observaciones y estados de auditoría guardados.")
+                st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
+                st.session_state.ultima_sincro = datetime.now().strftime("%H:%M:%S")
+                st.session_state["flash_msg"] = ("success", "✅ Observaciones, estados y tarjetas actualizados en línea.")
+                st.rerun()
             else:
                 st.error(f"Error al guardar: {res.get('error')}")
 
@@ -1242,6 +1270,7 @@ def render_tab_estadisticas_dias():
 
 
 def render_tab_personal():
+    mostrar_aviso_pendiente()
     st.subheader("👥 Gestión Dinámica de Personal Operativo (PIN)")
     st.caption(
         "Cada cambio se guarda automáticamente en la base maestra. "
@@ -1249,7 +1278,7 @@ def render_tab_personal():
     )
 
     col_alta, col_retiro = st.columns(2)
-    sedes_opciones = sorted(st.session_state.tarifas["Sede"].unique().tolist())
+    sedes_opciones = sorted(st.session_state.tarifas["Sede"].unique().tolist()) or ["Cali Norte", "Cali Sur", "Yumbo"]
 
     with col_alta:
         with st.expander("➕ Registrar Nuevo Ingreso (Fijo o Servicios)", expanded=True):
@@ -1288,7 +1317,7 @@ def render_tab_personal():
                             }
                             aviso = st.empty()
                             aviso.markdown(
-                                '<div class="login-loading-box">⏳ Guardando colaborador, por favor espere...</div>',
+                                '<div class="login-loading-box">⏳ Guardando colaborador y actualizando tablero, por favor espere...</div>',
                                 unsafe_allow_html=True,
                             )
                             res = guardar_fila_nube(
@@ -1299,7 +1328,10 @@ def render_tab_personal():
                             aviso.empty()
                             if res.get("ok"):
                                 sincronizar_todo_desde_nube(mostrar_toast=False)
-                                st.success(f"✅ {nombre_in} activado con PIN `{pin_final}`.")
+                                st.session_state["flash_msg"] = (
+                                    "success",
+                                    f"✅ {nombre_in} activado con PIN `{pin_final}` y tarjetas actualizadas.",
+                                )
                                 st.rerun()
                             else:
                                 st.error(f"Error al guardar colaborador: {res.get('error')}")
@@ -1324,7 +1356,7 @@ def render_tab_personal():
 
                         aviso = st.empty()
                         aviso.markdown(
-                            '<div class="login-loading-box">⏳ Actualizando retiro, por favor espere...</div>',
+                            '<div class="login-loading-box">⏳ Actualizando retiro y tablero, por favor espere...</div>',
                             unsafe_allow_html=True,
                         )
                         res = reemplazar_hoja_nube(
@@ -1334,8 +1366,13 @@ def render_tab_personal():
                         )
                         aviso.empty()
                         if res.get("ok"):
-                            st.session_state.personal = df_upd
-                            st.warning(f"🔒 {persona_ret} retirado con corte al {fecha_corte_ret}.")
+                            st.session_state.personal = normalizar_df_personal(df_upd)
+                            st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
+                            st.session_state.ultima_sincro = datetime.now().strftime("%H:%M:%S")
+                            st.session_state["flash_msg"] = (
+                                "warning",
+                                f"🔒 {persona_ret} retirado con corte al {fecha_corte_ret}. Tablero actualizado.",
+                            )
                             st.rerun()
                         else:
                             st.error(f"Error al actualizar retiro: {res.get('error')}")
@@ -1350,6 +1387,7 @@ def render_tab_personal():
         "(puedes asignarlos a una sede específica o a 'Todas') y Auditoría Cañaveral."
     )
 
+    ed_ver = st.session_state.get("ed_ver", 0)
     edit_admins = st.data_editor(
         st.session_state.usuarios_admin,
         use_container_width=True,
@@ -1372,7 +1410,7 @@ def render_tab_personal():
                 required=True,
             ),
         },
-        key="editor_usuarios_admin",
+        key=f"editor_usuarios_admin_{ed_ver}",
     )
 
     if st.button("💾 Guardar Usuarios Administrativos", type="primary"):
@@ -1390,12 +1428,16 @@ def render_tab_personal():
         aviso.empty()
         if res.get("ok"):
             st.session_state.usuarios_admin = df_adm_clean
-            st.success("✅ Usuarios administrativos actualizados.")
+            st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
+            st.session_state.ultima_sincro = datetime.now().strftime("%H:%M:%S")
+            st.session_state["flash_msg"] = ("success", "✅ Usuarios administrativos actualizados.")
+            st.rerun()
         else:
             st.error(f"Error al guardar usuarios administrativos: {res.get('error')}")
 
 
 def render_tab_tarifas():
+    mostrar_aviso_pendiente()
     st.subheader("💲 Matriz Autónoma de Tarifas y Jornada Base")
     c_j1, c_j2 = st.columns([1, 2.5])
     with c_j1:
@@ -1412,6 +1454,7 @@ def render_tab_tarifas():
             "automáticamente **Horas Extras**. Los domingos y festivos aplican tarifa fija + recargo horario."
         )
 
+    ed_ver = st.session_state.get("ed_ver", 0)
     tarifas_editadas = st.data_editor(
         st.session_state.tarifas,
         use_container_width=True,
@@ -1423,7 +1466,7 @@ def render_tab_tarifas():
             "Tarifa Fija Dom/Fest ($)": st.column_config.NumberColumn(format="$ %d"),
             "Valor Hora Recargo Dom/Fest ($)": st.column_config.NumberColumn(format="$ %d"),
         },
-        key="editor_tarifas_admin",
+        key=f"editor_tarifas_admin_{ed_ver}",
     )
 
     if st.button("💾 Guardar Tarifas", type="primary"):
@@ -1441,12 +1484,16 @@ def render_tab_tarifas():
         aviso.empty()
         if res.get("ok"):
             st.session_state.tarifas = tarifas_limpias
-            st.success("✅ Tarifas actualizadas correctamente.")
+            st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
+            st.session_state.ultima_sincro = datetime.now().strftime("%H:%M:%S")
+            st.session_state["flash_msg"] = ("success", "✅ Tarifas actualizadas correctamente.")
+            st.rerun()
         else:
             st.error(f"Error al guardar tarifas: {res.get('error')}")
 
 
 def render_tab_digitacion_rapida():
+    mostrar_aviso_pendiente()
     st.subheader("⚡ Digitación Rápida Administrativa (Contingencia / Planillas Físicas)")
     st.caption(
         "Permite registrar turnos de cualquier mensajero directamente desde Administración "
@@ -1508,7 +1555,7 @@ def render_tab_digitacion_rapida():
                 }
                 aviso = st.empty()
                 aviso.markdown(
-                    '<div class="login-loading-box">⏳ Guardando turno, por favor espere...</div>',
+                    '<div class="login-loading-box">⏳ Guardando turno y actualizando indicadores, por favor espere...</div>',
                     unsafe_allow_html=True,
                 )
                 res = guardar_fila_nube(
@@ -1519,7 +1566,11 @@ def render_tab_digitacion_rapida():
                 aviso.empty()
                 if res.get("ok"):
                     sincronizar_todo_desde_nube(mostrar_toast=False)
-                    st.success(f"✅ Turno de {persona['Nombre Completo']} ({f_str}) guardado correctamente.")
+                    st.session_state["flash_msg"] = (
+                        "success",
+                        f"✅ Turno de {persona['Nombre Completo']} ({f_str}) guardado y tablero actualizado.",
+                    )
+                    st.rerun()
                 else:
                     st.error(f"Error al guardar: {res.get('error')}")
 
