@@ -1,7 +1,8 @@
 import base64
 import io
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
 import streamlit as st
@@ -9,11 +10,27 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 # ==============================================================================
-# 1. CONFIGURACIÓN GLOBAL, RUTAS DE BRANDING Y REGLAS DE NEGOCIO
+# 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.5_header_limpio_sin_div"
+SCHEMA_VERSION = "v3.6_hora_colombia_y_login_rapido"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
+
+try:
+    TZ_COLOMBIA = ZoneInfo("America/Bogota")
+except Exception:
+    TZ_COLOMBIA = timezone(timedelta(hours=-5))
+
+
+def ahora_colombia() -> datetime:
+    """Devuelve la fecha y hora exacta en Colombia (America/Bogota, UTC-5)."""
+    return datetime.now(TZ_COLOMBIA)
+
+
+def hoy_colombia() -> date:
+    """Devuelve la fecha actual en Colombia."""
+    return ahora_colombia().date()
+
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -397,7 +414,11 @@ def _normalizar_fecha_str(val) -> str:
         return ""
     s = str(val).strip()
     if "T" in s:
-        return s.split("T")[0]
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            return dt.astimezone(TZ_COLOMBIA).strftime("%Y-%m-%d")
+        except Exception:
+            return s.split("T")[0]
     return s[:10]
 
 
@@ -408,7 +429,7 @@ def _normalizar_hora_str(val) -> str:
     if "T" in s:
         try:
             dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
-            return dt.strftime("%H:%M")
+            return dt.astimezone(TZ_COLOMBIA).strftime("%H:%M")
         except Exception:
             pass
     return s[:5]
@@ -489,7 +510,7 @@ def leer_hoja_nube(nombre_hoja: str) -> tuple[bool, pd.DataFrame, str]:
     if not APPS_SCRIPT_URL:
         return False, pd.DataFrame(), "APPS_SCRIPT_URL no configurada en Secrets."
     try:
-        resp = requests.get(APPS_SCRIPT_URL, params={"sheet": nombre_hoja}, timeout=15)
+        resp = requests.get(APPS_SCRIPT_URL, params={"sheet": nombre_hoja}, timeout=12)
         resp.raise_for_status()
         payload = resp.json()
         if not payload.get("ok"):
@@ -512,7 +533,7 @@ def guardar_fila_nube(nombre_hoja: str, row_dict: dict, usuario: str) -> dict:
                 "row": row_dict,
                 "usuario": usuario,
             },
-            timeout=18,
+            timeout=15,
         )
         resp.raise_for_status()
         return resp.json()
@@ -533,7 +554,7 @@ def reemplazar_hoja_nube(nombre_hoja: str, df: pd.DataFrame, usuario: str) -> di
                 "rows": registros,
                 "usuario": usuario,
             },
-            timeout=20,
+            timeout=18,
         )
         resp.raise_for_status()
         return resp.json()
@@ -579,9 +600,9 @@ def sincronizar_todo_desde_nube(mostrar_toast: bool = False):
         st.session_state.usuarios_admin = pd.DataFrame(columns=COLS_USUARIOS_ADMIN)
 
     st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
-    st.session_state.ultima_sincro = datetime.now().strftime("%H:%M:%S")
+    st.session_state.ultima_sincro = ahora_colombia().strftime("%I:%M:%S %p")
     if mostrar_toast and ok_p:
-        st.toast("Datos sincronizados con Google Sheets.", icon="☁️")
+        st.toast("Datos sincronizados con Google Sheets (Hora Colombia).", icon="☁️")
 
 
 def mostrar_aviso_pendiente():
@@ -803,7 +824,7 @@ def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFram
         ws.row_dimensions[1].height = 28
 
         ws.merge_cells("A2:O2")
-        ws["A2"] = f"Generado el {date.today().strftime('%d/%m/%Y')}  |  Liquidación automática por marcación horaria y calendario de festivos"
+        ws["A2"] = f"Generado el {ahora_colombia().strftime('%d/%m/%Y %I:%M %p')} (Hora Colombia)  |  Liquidación automática por marcación horaria y calendario de festivos"
         ws["A2"].font = Font(name="Calibri", size=10, italic=True, color="1E4E79")
         ws.row_dimensions[2].height = 20
 
@@ -866,7 +887,7 @@ def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFram
 
 
 # ==============================================================================
-# 6. PANTALLA DE INICIO DE SESIÓN (4 PERFILES + INDICADOR VISUAL DE CARGA)
+# 6. PANTALLA DE INICIO DE SESIÓN (VALIDACIÓN INSTANTÁNEA DE CAMPOS VACÍOS)
 # ==============================================================================
 def render_login():
     render_encabezado_corporativo(mostrar_badges=False)
@@ -898,34 +919,45 @@ def render_login():
                 estado_login_placeholder = st.empty()
 
                 if submit_trab:
-                    estado_login_placeholder.markdown(
-                        '<div class="login-loading-box">⏳ Ingresando al sistema, por favor espere...</div>',
-                        unsafe_allow_html=True,
-                    )
-                    sincronizar_todo_desde_nube(mostrar_toast=False)
-                    df_p = st.session_state.personal
                     ced_limpia = _limpiar_texto_id(cedula_in.replace(".", ""))
                     pin_limpio = _limpiar_texto_id(pin_in)
 
-                    match = df_p[
-                        (df_p["Cédula"].apply(_limpiar_texto_id) == ced_limpia)
-                        & (df_p["PIN"].apply(_limpiar_texto_id) == pin_limpio)
-                    ]
-                    if match.empty:
-                        estado_login_placeholder.empty()
-                        st.error("Cédula o PIN incorrectos. Verifica con Administración SERGEM.")
-                    elif match.iloc[0]["Estado"] != "Activo":
-                        estado_login_placeholder.empty()
-                        st.warning("Este usuario figura como Liquidado / Retirado y no puede registrar turnos.")
+                    # 1. Validación inmediata si no digitaron datos (cero espera)
+                    if not ced_limpia or not pin_limpio:
+                        st.warning("⚠️ Por favor digita tu número de cédula y tu PIN antes de ingresar.")
                     else:
-                        st.session_state.auth = {
-                            "autenticado": True,
-                            "rol": "trabajador",
-                            "nombre": match.iloc[0]["Nombre Completo"],
-                            "cedula": match.iloc[0]["Cédula"],
-                            "sede_asignada": match.iloc[0]["Sede"],
-                        }
-                        st.rerun()
+                        df_p = st.session_state.personal
+                        match = df_p[
+                            (df_p["Cédula"].apply(_limpiar_texto_id) == ced_limpia)
+                            & (df_p["PIN"].apply(_limpiar_texto_id) == pin_limpio)
+                        ]
+                        # Solo consulta la nube si no está en la base ya cargada en memoria
+                        if match.empty:
+                            estado_login_placeholder.markdown(
+                                '<div class="login-loading-box">⏳ Verificando credenciales en línea, por favor espere...</div>',
+                                unsafe_allow_html=True,
+                            )
+                            sincronizar_todo_desde_nube(mostrar_toast=False)
+                            df_p = st.session_state.personal
+                            match = df_p[
+                                (df_p["Cédula"].apply(_limpiar_texto_id) == ced_limpia)
+                                & (df_p["PIN"].apply(_limpiar_texto_id) == pin_limpio)
+                            ]
+                            estado_login_placeholder.empty()
+
+                        if match.empty:
+                            st.error("Cédula o PIN incorrectos. Verifica con Administración SERGEM.")
+                        elif match.iloc[0]["Estado"] != "Activo":
+                            st.warning("Este usuario figura como Liquidado / Retirado y no puede registrar turnos.")
+                        else:
+                            st.session_state.auth = {
+                                "autenticado": True,
+                                "rol": "trabajador",
+                                "nombre": match.iloc[0]["Nombre Completo"],
+                                "cedula": match.iloc[0]["Cédula"],
+                                "sede_asignada": match.iloc[0]["Sede"],
+                            }
+                            st.rerun()
 
         else:
             mapa_roles = {
@@ -942,32 +974,47 @@ def render_login():
                 estado_login_placeholder = st.empty()
 
                 if submit_adm:
-                    estado_login_placeholder.markdown(
-                        '<div class="login-loading-box">⏳ Ingresando al sistema, por favor espere...</div>',
-                        unsafe_allow_html=True,
-                    )
-                    sincronizar_todo_desde_nube(mostrar_toast=False)
-                    df_u = st.session_state.usuarios_admin
-                    match_u = df_u[
-                        (df_u["Rol"] == rol_key)
-                        & (df_u["Usuario"].str.lower() == user_in.strip().lower())
-                        & (df_u["Clave"] == pass_in.strip())
-                    ]
-                    if match_u.empty:
-                        estado_login_placeholder.empty()
-                        st.error("Usuario o contraseña incorrectos para el perfil seleccionado.")
-                    elif match_u.iloc[0]["Estado"] != "Activo":
-                        estado_login_placeholder.empty()
-                        st.warning("Este usuario administrativo se encuentra Inactivo.")
+                    usr_clean = user_in.strip().lower()
+                    pwd_clean = pass_in.strip()
+
+                    # 1. Validación inmediata si no digitaron datos (cero espera)
+                    if not usr_clean or not pwd_clean:
+                        st.warning("⚠️ Por favor digita tu usuario y contraseña antes de ingresar.")
                     else:
-                        st.session_state.auth = {
-                            "autenticado": True,
-                            "rol": rol_key,
-                            "nombre": match_u.iloc[0]["Nombre_Mostrar"],
-                            "cedula": None,
-                            "sede_asignada": match_u.iloc[0]["Sede_Asignada"] or "Todas",
-                        }
-                        st.rerun()
+                        df_u = st.session_state.usuarios_admin
+                        match_u = df_u[
+                            (df_u["Rol"] == rol_key)
+                            & (df_u["Usuario"].str.lower() == usr_clean)
+                            & (df_u["Clave"] == pwd_clean)
+                        ]
+                        # Solo consulta la nube si no está en la base ya cargada en memoria
+                        if match_u.empty:
+                            estado_login_placeholder.markdown(
+                                '<div class="login-loading-box">⏳ Verificando credenciales en línea, por favor espere...</div>',
+                                unsafe_allow_html=True,
+                            )
+                            sincronizar_todo_desde_nube(mostrar_toast=False)
+                            df_u = st.session_state.usuarios_admin
+                            match_u = df_u[
+                                (df_u["Rol"] == rol_key)
+                                & (df_u["Usuario"].str.lower() == usr_clean)
+                                & (df_u["Clave"] == pwd_clean)
+                            ]
+                            estado_login_placeholder.empty()
+
+                        if match_u.empty:
+                            st.error("Usuario o contraseña incorrectos para el perfil seleccionado.")
+                        elif match_u.iloc[0]["Estado"] != "Activo":
+                            st.warning("Este usuario administrativo se encuentra Inactivo.")
+                        else:
+                            st.session_state.auth = {
+                                "autenticado": True,
+                                "rol": rol_key,
+                                "nombre": match_u.iloc[0]["Nombre_Mostrar"],
+                                "cedula": None,
+                                "sede_asignada": match_u.iloc[0]["Sede_Asignada"] or "Todas",
+                            }
+                            st.rerun()
 
 
 # ==============================================================================
@@ -1006,7 +1053,7 @@ def dialogo_confirmar_turno(registro_pendiente: dict):
             sincronizar_todo_desde_nube(mostrar_toast=False)
             st.session_state["flash_msg"] = (
                 "success",
-                "✅ Marcación guardada correctamente. Queda pendiente de aprobación del encargado de punto.",
+                "✅ Marcación guardada correctamente (Hora Colombia). Queda pendiente de aprobación del encargado de punto.",
             )
             st.session_state["obs_trabajador_input"] = ""
             st.rerun()
@@ -1045,7 +1092,8 @@ def render_vista_trabajador():
             "automáticamente extras y recargos dominicales o festivos."
         )
 
-        fecha_op = st.date_input("Fecha del turno:", value=date.today(), max_value=date.today())
+        fecha_hoy_co = hoy_colombia()
+        fecha_op = st.date_input("Fecha del turno:", value=fecha_hoy_co, max_value=fecha_hoy_co)
         fecha_str = fecha_op.strftime("%Y-%m-%d")
         ya_registrado = existe_turno_duplicado(cedula_usr, fecha_str)
 
@@ -1101,7 +1149,7 @@ def render_vista_trabajador():
                         "Horas Dom/Fest": calc["horas_recargo_df"],
                         "Validación": "Pendiente Aprobación",
                         "Observación / Soporte": obs_txt.strip() if obs_txt.strip() else "Sin novedad",
-                        "Registrado_En": datetime.now().isoformat(),
+                        "Registrado_En": ahora_colombia().strftime("%Y-%m-%d %H:%M:%S"),
                     }
                     dialogo_confirmar_turno(registro_pendiente)
 
@@ -1200,7 +1248,7 @@ def render_vista_encargado_punto():
         if res.get("ok"):
             st.session_state.registros_diarios = df_maestro_upd
             st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
-            st.session_state.ultima_sincro = datetime.now().strftime("%H:%M:%S")
+            st.session_state.ultima_sincro = ahora_colombia().strftime("%I:%M:%S %p")
             st.session_state["flash_msg"] = ("success", "✅ Validaciones guardadas y tablero actualizado en línea.")
             st.rerun()
         else:
@@ -1263,7 +1311,7 @@ def render_tab_prefactura(modo_auditor=False):
                     if res.get("ok"):
                         st.session_state.prefactura_q1 = normalizar_df_prefactura(df_nuevos.copy())
                         st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
-                        st.session_state.ultima_sincro = datetime.now().strftime("%H:%M:%S")
+                        st.session_state.ultima_sincro = ahora_colombia().strftime("%I:%M:%S %p")
                         st.session_state["flash_msg"] = ("success", "✅ Prefactura recalculada y actualizada en línea.")
                         st.rerun()
                     else:
@@ -1339,7 +1387,7 @@ def render_tab_prefactura(modo_auditor=False):
             if res.get("ok"):
                 st.session_state.prefactura_q1 = df_actualizado
                 st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
-                st.session_state.ultima_sincro = datetime.now().strftime("%H:%M:%S")
+                st.session_state.ultima_sincro = ahora_colombia().strftime("%I:%M:%S %p")
                 st.session_state["flash_msg"] = ("success", "✅ Observaciones, estados y tarjetas actualizados en línea.")
                 st.rerun()
             else:
@@ -1352,7 +1400,7 @@ def render_tab_prefactura(modo_auditor=False):
         st.download_button(
             label="📥 Descargar Excel Oficial (.xlsx)",
             data=excel_bytes,
-            file_name=f"PREFACTURA_SERGEM_CANAVERAL_{date.today().strftime('%Y%m%d')}.xlsx",
+            file_name=f"PREFACTURA_SERGEM_CANAVERAL_{hoy_colombia().strftime('%Y%m%d')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True,
             key=f"dl_{modo_auditor}",
@@ -1406,6 +1454,7 @@ def render_tab_personal():
 
     col_alta, col_retiro = st.columns(2)
     sedes_opciones = sorted(st.session_state.tarifas["Sede"].unique().tolist()) or ["Cali Norte", "Cali Sur", "Yumbo"]
+    fecha_hoy_co = hoy_colombia()
 
     with col_alta:
         with st.expander("➕ Registrar Nuevo Ingreso (Fijo o Servicios)", expanded=True):
@@ -1419,7 +1468,7 @@ def render_tab_personal():
                 c5, c6, c7 = st.columns(3)
                 vinc_in = c5.selectbox("Modalidad:", ["Fijo / Planta", "Prestación de Servicios"])
                 pin_in = c6.text_input("PIN Celular (4 dígitos):", placeholder="Ej. 5222")
-                fecha_in = c7.date_input("Fecha Ingreso:", value=date.today())
+                fecha_in = c7.date_input("Fecha Ingreso:", value=fecha_hoy_co)
 
                 if st.form_submit_button("💾 Activar Colaborador", use_container_width=True, type="primary"):
                     if cedula_in.strip() and nombre_in.strip():
@@ -1471,7 +1520,7 @@ def render_tab_personal():
             activos_lista = df_p[df_p["Estado"] == "Activo"]["Nombre Completo"].tolist() if not df_p.empty else []
             with st.form("form_retiro"):
                 persona_ret = st.selectbox("Colaborador activo:", activos_lista if activos_lista else ["Sin activos"])
-                fecha_corte_ret = st.date_input("Fecha de corte / liquidación:", value=date.today())
+                fecha_corte_ret = st.date_input("Fecha de corte / liquidación:", value=fecha_hoy_co)
                 st.text_input("Motivo de retiro (opcional):", placeholder="Ej. Fin de reemplazo")
 
                 if st.form_submit_button("🔒 Marcar como Liquidado / Retirado", use_container_width=True, type="primary"):
@@ -1495,7 +1544,7 @@ def render_tab_personal():
                         if res.get("ok"):
                             st.session_state.personal = normalizar_df_personal(df_upd)
                             st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
-                            st.session_state.ultima_sincro = datetime.now().strftime("%H:%M:%S")
+                            st.session_state.ultima_sincro = ahora_colombia().strftime("%I:%M:%S %p")
                             st.session_state["flash_msg"] = (
                                 "warning",
                                 f"🔒 {persona_ret} retirado con corte al {fecha_corte_ret}. Tablero actualizado.",
@@ -1556,7 +1605,7 @@ def render_tab_personal():
         if res.get("ok"):
             st.session_state.usuarios_admin = df_adm_clean
             st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
-            st.session_state.ultima_sincro = datetime.now().strftime("%H:%M:%S")
+            st.session_state.ultima_sincro = ahora_colombia().strftime("%I:%M:%S %p")
             st.session_state["flash_msg"] = ("success", "✅ Usuarios administrativos actualizados.")
             st.rerun()
         else:
@@ -1612,7 +1661,7 @@ def render_tab_tarifas():
         if res.get("ok"):
             st.session_state.tarifas = tarifas_limpias
             st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
-            st.session_state.ultima_sincro = datetime.now().strftime("%H:%M:%S")
+            st.session_state.ultima_sincro = ahora_colombia().strftime("%I:%M:%S %p")
             st.session_state["flash_msg"] = ("success", "✅ Tarifas actualizadas correctamente.")
             st.rerun()
         else:
@@ -1640,7 +1689,7 @@ def render_tab_digitacion_rapida():
     with st.form("form_digitacion_admin", clear_on_submit=False):
         sel_label = st.selectbox("Selecciona el Mensajero:", list(opciones_pers.keys()))
         c1, c2, c3, c4, c5 = st.columns(5)
-        f_turno = c1.date_input("Fecha:", value=date.today(), key="adm_f_turno")
+        f_turno = c1.date_input("Fecha:", value=hoy_colombia(), key="adm_f_turno")
         h_in = c2.time_input("Ingreso:", value=time(7, 0), key="adm_h_in")
         h_sa = c3.time_input("Salida Alm.:", value=time(12, 0), key="adm_h_sa")
         h_ra = c4.time_input("Regreso Alm.:", value=time(13, 0), key="adm_h_ra")
@@ -1678,7 +1727,7 @@ def render_tab_digitacion_rapida():
                     "Horas Dom/Fest": calc["horas_recargo_df"],
                     "Validación": est_adm,
                     "Observación / Soporte": obs_adm.strip() if obs_adm.strip() else "Cargado por Administración",
-                    "Registrado_En": datetime.now().isoformat(),
+                    "Registrado_En": ahora_colombia().strftime("%Y-%m-%d %H:%M:%S"),
                 }
                 aviso = st.empty()
                 aviso.markdown(
@@ -1729,14 +1778,14 @@ else:
             st.rerun()
 
         if st.session_state.get("nube_conectada"):
-            st.caption(f"🟢 Base sincronizada ({st.session_state.get('ultima_sincro', '')})")
+            st.caption(f"🟢 Base sincronizada ({st.session_state.get('ultima_sincro', '')} CO)")
         else:
             st.caption("🔴 Sin conexión con la base de datos")
 
         st.divider()
         st.info(
             "⏱️ **Cálculo automático:** El trabajador marca sus 4 horas; el sistema liquida extras, "
-            "festivos y día de la semana en tiempo real."
+            "festivos y día de la semana en tiempo real (Hora Colombia)."
         )
         st.caption("Desarrollado por **Gestión Logik**")
 
