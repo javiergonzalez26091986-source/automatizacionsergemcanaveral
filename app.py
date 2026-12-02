@@ -1,15 +1,17 @@
 import io
 from datetime import date, datetime, time, timedelta
 import pandas as pd
+import requests
 import streamlit as st
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 # ==============================================================================
-# 1. ZONA DE DATOS MAESTROS (Reemplazar aquí con la base real de SERGEM)
+# 1. CONFIGURACIÓN GLOBAL, CONEXIÓN GOOGLE SHEETS Y REGLAS DE NEGOCIO
 # ==============================================================================
 
-SCHEMA_VERSION = "v2.2_pin_horarios"
+SCHEMA_VERSION = "v3.0_produccion_gsheets"
+APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 # Festivos oficiales en Colombia (2026)
 FESTIVOS_COLOMBIA = {
@@ -26,8 +28,28 @@ CREDENCIALES_ADMIN = {
     "auditor_canaveral": {"usuario": "fabian", "clave": "canaveral2026", "nombre": "Auditoría Cañaveral (Sr. Fabián)"},
 }
 
-# Matriz inicial de tarifas por Sede y Vehículo (100% editable también desde la app)
-DATOS_INICIALES_TARIFAS = [
+COLS_PERSONAL = [
+    "ID", "Cédula", "PIN", "Nombre Completo", "Sede",
+    "Vehículo", "Vinculación", "Estado", "Fecha Ingreso", "Fecha Corte",
+]
+COLS_TARIFAS = [
+    "Sede", "Vehículo", "Tarifa Día ($)", "Valor Hora Extra ($)",
+    "Tarifa Fija Dom/Fest ($)", "Valor Hora Recargo Dom/Fest ($)",
+]
+COLS_REGISTROS = [
+    "ID_Reg", "Fecha", "Día", "Día Semana", "Tipo Día", "Sede",
+    "Cédula", "Mensajero", "Vehículo", "Ingreso", "Salida Almuerzo",
+    "Regreso Almuerzo", "Salida Turno", "Horas Netas", "Horas Extras",
+    "Horas Dom/Fest", "Validación", "Observación / Soporte", "Registrado_En",
+]
+COLS_PREFACTURA = [
+    "Quincena", "Sede", "Cédula", "Mensajero", "Vehículo",
+    "Vinculación", "Días Trabajados", "Cant. Días", "Horas Extras",
+    "Días Dom/Fest", "Horas Dom/Fest", "Valor Liquidado ($)",
+    "Observación Cañaveral (Fabián)", "Respuesta / Ajuste SERGEM", "Estado Auditoría",
+]
+
+DATOS_RESPALDO_TARIFAS = [
     {"Sede": "Cali Norte", "Vehículo": "Moto", "Tarifa Día ($)": 138000, "Valor Hora Extra ($)": 11500, "Tarifa Fija Dom/Fest ($)": 165000, "Valor Hora Recargo Dom/Fest ($)": 14500},
     {"Sede": "Cali Norte", "Vehículo": "Camioneta", "Tarifa Día ($)": 255000, "Valor Hora Extra ($)": 19200, "Tarifa Fija Dom/Fest ($)": 298000, "Valor Hora Recargo Dom/Fest ($)": 24000},
     {"Sede": "Cali Sur", "Vehículo": "Moto", "Tarifa Día ($)": 138000, "Valor Hora Extra ($)": 11500, "Tarifa Fija Dom/Fest ($)": 165000, "Valor Hora Recargo Dom/Fest ($)": 14500},
@@ -38,21 +60,6 @@ DATOS_INICIALES_TARIFAS = [
     {"Sede": "Jamundí", "Vehículo": "Moto", "Tarifa Día ($)": 146000, "Valor Hora Extra ($)": 12200, "Tarifa Fija Dom/Fest ($)": 175000, "Valor Hora Recargo Dom/Fest ($)": 15300},
     {"Sede": "Tuluá", "Vehículo": "Camioneta", "Tarifa Día ($)": 282000, "Valor Hora Extra ($)": 21400, "Tarifa Fija Dom/Fest ($)": 330000, "Valor Hora Recargo Dom/Fest ($)": 26800},
     {"Sede": "Buga", "Vehículo": "Moto", "Tarifa Día ($)": 149000, "Valor Hora Extra ($)": 12500, "Tarifa Fija Dom/Fest ($)": 178000, "Valor Hora Recargo Dom/Fest ($)": 15600},
-]
-
-# Base maestra de trabajadores (el PIN permite que cada trabajador entre desde su celular)
-DATOS_INICIALES_PERSONAL = [
-    {"ID": "SG-101", "Cédula": "1144082310", "PIN": "2310", "Nombre Completo": "Carlos Andrés Mejía", "Sede": "Cali Norte", "Vehículo": "Camioneta", "Vinculación": "Fijo / Planta", "Estado": "Activo", "Fecha Ingreso": "2026-08-01", "Fecha Corte": ""},
-    {"ID": "SG-102", "Cédula": "1107094512", "PIN": "4512", "Nombre Completo": "Jhonatan Stiven Ortiz", "Sede": "Cali Sur", "Vehículo": "Moto", "Vinculación": "Fijo / Planta", "Estado": "Activo", "Fecha Ingreso": "2026-08-01", "Fecha Corte": ""},
-    {"ID": "SG-103", "Cédula": "1085312889", "PIN": "2889", "Nombre Completo": "Luis Fernando Caicedo", "Sede": "Cali Sur", "Vehículo": "Chopper", "Vinculación": "Fijo / Planta", "Estado": "Activo", "Fecha Ingreso": "2026-08-15", "Fecha Corte": ""},
-    {"ID": "SG-104", "Cédula": "1112456781", "PIN": "6781", "Nombre Completo": "Diego Alejandro Rincón", "Sede": "Yumbo", "Vehículo": "Camioneta", "Vinculación": "Fijo / Planta", "Estado": "Activo", "Fecha Ingreso": "2026-08-01", "Fecha Corte": ""},
-    {"ID": "SG-105", "Cédula": "1006234990", "PIN": "4990", "Nombre Completo": "Brayan Alexis Zapata", "Sede": "Yumbo", "Vehículo": "Moto", "Vinculación": "Prestación de Servicios", "Estado": "Activo", "Fecha Ingreso": "2026-10-03", "Fecha Corte": ""},
-    {"ID": "SG-106", "Cédula": "1113678214", "PIN": "8214", "Nombre Completo": "Héctor Fabio Valencia", "Sede": "Palmira", "Vehículo": "Chopper", "Vinculación": "Fijo / Planta", "Estado": "Activo", "Fecha Ingreso": "2026-08-01", "Fecha Corte": ""},
-    {"ID": "SG-107", "Cédula": "1143890115", "PIN": "0115", "Nombre Completo": "Kevin Santiago Mosquera", "Sede": "Jamundí", "Vehículo": "Moto", "Vinculación": "Prestación de Servicios", "Estado": "Activo", "Fecha Ingreso": "2026-11-02", "Fecha Corte": ""},
-    {"ID": "SG-108", "Cédula": "1116254908", "PIN": "4908", "Nombre Completo": "Óscar Iván Restrepo", "Sede": "Tuluá", "Vehículo": "Camioneta", "Vinculación": "Fijo / Planta", "Estado": "Activo", "Fecha Ingreso": "2026-08-01", "Fecha Corte": ""},
-    {"ID": "SG-109", "Cédula": "1115078432", "PIN": "8432", "Nombre Completo": "Sebastián Gómez Vélez", "Sede": "Buga", "Vehículo": "Moto", "Vinculación": "Fijo / Planta", "Estado": "Activo", "Fecha Ingreso": "2026-09-01", "Fecha Corte": ""},
-    {"ID": "SG-110", "Cédula": "1144199654", "PIN": "9654", "Nombre Completo": "Andrés Felipe Quintero", "Sede": "Cali Norte", "Vehículo": "Moto", "Vinculación": "Prestación de Servicios", "Estado": "Activo", "Fecha Ingreso": "2026-11-16", "Fecha Corte": ""},
-    {"ID": "SG-111", "Cédula": "1061782340", "PIN": "2340", "Nombre Completo": "Mauricio Paredes León", "Sede": "Palmira", "Vehículo": "Chopper", "Vinculación": "Prestación de Servicios", "Estado": "Liquidado / Retirado", "Fecha Ingreso": "2026-09-10", "Fecha Corte": "2026-11-12"},
 ]
 
 DIAS_SEMANA_ES = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
@@ -164,8 +171,6 @@ st.markdown(
     .stTabs [aria-selected="true"] p {
         color: #FFFFFF !important;
     }
-
-    /* CORRECCIÓN DE LEGIBILIDAD EN TODOS LOS BOTONES (Formulario, Primarios y Descarga) */
     div[data-testid="stFormSubmitButton"] button,
     div[data-testid="stDownloadButton"] button,
     button[kind="primary"],
@@ -196,7 +201,192 @@ st.markdown(
 
 
 # ==============================================================================
-# 3. MOTOR DE CÁLCULO HORARIO, CALENDARIO COLOMBIANO Y CONSOLIDACIÓN
+# 3. CAPA DE PERSISTENCIA CON GOOGLE SHEETS (APPS SCRIPT WEB APP)
+# ==============================================================================
+def _limpiar_texto_id(val) -> str:
+    if pd.isna(val) or val is None:
+        return ""
+    s = str(val).strip()
+    if s.endswith(".0"):
+        s = s[:-2]
+    return s
+
+
+def _normalizar_fecha_str(val) -> str:
+    if pd.isna(val) or val is None or str(val).strip() == "":
+        return ""
+    s = str(val).strip()
+    if "T" in s:
+        return s.split("T")[0]
+    return s[:10]
+
+
+def _normalizar_hora_str(val) -> str:
+    if pd.isna(val) or val is None or str(val).strip() == "":
+        return "00:00"
+    s = str(val).strip()
+    if "T" in s:
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            return dt.strftime("%H:%M")
+        except Exception:
+            pass
+    return s[:5]
+
+
+def normalizar_df_personal(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return pd.DataFrame(columns=COLS_PERSONAL)
+    for col in COLS_PERSONAL:
+        if col not in df.columns:
+            df[col] = ""
+    df = df[COLS_PERSONAL].copy()
+    df["Cédula"] = df["Cédula"].apply(_limpiar_texto_id)
+    df["PIN"] = df["PIN"].apply(lambda x: _limpiar_texto_id(x).zfill(4) if _limpiar_texto_id(x) else "")
+    df["Fecha Ingreso"] = df["Fecha Ingreso"].apply(_normalizar_fecha_str)
+    df["Fecha Corte"] = df["Fecha Corte"].apply(_normalizar_fecha_str)
+    return df
+
+
+def normalizar_df_tarifas(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return pd.DataFrame(DATOS_RESPALDO_TARIFAS)
+    for col in COLS_TARIFAS:
+        if col not in df.columns:
+            df[col] = 0
+    df = df[COLS_TARIFAS].copy()
+    for col_num in COLS_TARIFAS[2:]:
+        df[col_num] = pd.to_numeric(df[col_num], errors="coerce").fillna(0).astype(int)
+    return df
+
+
+def normalizar_df_registros(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return pd.DataFrame(columns=COLS_REGISTROS)
+    for col in COLS_REGISTROS:
+        if col not in df.columns:
+            df[col] = ""
+    df = df[COLS_REGISTROS].copy()
+    df["Fecha"] = df["Fecha"].apply(_normalizar_fecha_str)
+    df["Cédula"] = df["Cédula"].apply(_limpiar_texto_id)
+    for col_h in ["Ingreso", "Salida Almuerzo", "Regreso Almuerzo", "Salida Turno"]:
+        df[col_h] = df[col_h].apply(_normalizar_hora_str)
+    df["Día"] = pd.to_numeric(df["Día"], errors="coerce").fillna(1).astype(int)
+    for col_f in ["Horas Netas", "Horas Extras", "Horas Dom/Fest"]:
+        df[col_f] = pd.to_numeric(df[col_f], errors="coerce").fillna(0.0).round(2)
+    return df
+
+
+def normalizar_df_prefactura(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return pd.DataFrame(columns=COLS_PREFACTURA)
+    for col in COLS_PREFACTURA:
+        if col not in df.columns:
+            df[col] = ""
+    df = df[COLS_PREFACTURA].copy()
+    df["Cédula"] = df["Cédula"].apply(_limpiar_texto_id)
+    df["Días Trabajados"] = df["Días Trabajados"].apply(_limpiar_texto_id)
+    for col_i in ["Cant. Días", "Días Dom/Fest", "Valor Liquidado ($)"]:
+        df[col_i] = pd.to_numeric(df[col_i], errors="coerce").fillna(0).astype(int)
+    for col_f in ["Horas Extras", "Horas Dom/Fest"]:
+        df[col_f] = pd.to_numeric(df[col_f], errors="coerce").fillna(0.0).round(2)
+    return df
+
+
+def leer_hoja_nube(nombre_hoja: str) -> tuple[bool, pd.DataFrame, str]:
+    if not APPS_SCRIPT_URL:
+        return False, pd.DataFrame(), "APPS_SCRIPT_URL no configurada en Secrets."
+    try:
+        resp = requests.get(APPS_SCRIPT_URL, params={"sheet": nombre_hoja}, timeout=15)
+        resp.raise_for_status()
+        payload = resp.json()
+        if not payload.get("ok"):
+            return False, pd.DataFrame(), payload.get("error", "Error desconocido en Apps Script.")
+        datos = payload.get("data", [])
+        return True, pd.DataFrame(datos), "OK"
+    except Exception as exc:
+        return False, pd.DataFrame(), str(exc)
+
+
+def guardar_fila_nube(nombre_hoja: str, row_dict: dict, usuario: str) -> dict:
+    if not APPS_SCRIPT_URL:
+        return {"ok": False, "error": "APPS_SCRIPT_URL no configurada en Secrets."}
+    try:
+        resp = requests.post(
+            APPS_SCRIPT_URL,
+            json={
+                "action": "append_registro",
+                "sheet": nombre_hoja,
+                "row": row_dict,
+                "usuario": usuario,
+            },
+            timeout=18,
+        )
+        resp.raise_for_status()
+        return resp.json()
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def reemplazar_hoja_nube(nombre_hoja: str, df: pd.DataFrame, usuario: str) -> dict:
+    if not APPS_SCRIPT_URL:
+        return {"ok": False, "error": "APPS_SCRIPT_URL no configurada en Secrets."}
+    try:
+        registros = df.fillna("").to_dict(orient="records")
+        resp = requests.post(
+            APPS_SCRIPT_URL,
+            json={
+                "action": "replace_sheet",
+                "sheet": nombre_hoja,
+                "rows": registros,
+                "usuario": usuario,
+            },
+            timeout=20,
+        )
+        resp.raise_for_status()
+        return resp.json()
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def sincronizar_todo_desde_nube(mostrar_toast: bool = False):
+    ok_p, df_p, err_p = leer_hoja_nube("Personal")
+    ok_t, df_t, _ = leer_hoja_nube("Tarifas")
+    ok_r, df_r, _ = leer_hoja_nube("Registros_Diarios")
+    ok_f, df_f, _ = leer_hoja_nube("Prefactura")
+
+    if ok_p:
+        st.session_state.personal = normalizar_df_personal(df_p)
+        st.session_state.nube_conectada = True
+        st.session_state.nube_error = ""
+    else:
+        st.session_state.nube_conectada = False
+        st.session_state.nube_error = err_p
+        if "personal" not in st.session_state:
+            st.session_state.personal = pd.DataFrame(columns=COLS_PERSONAL)
+
+    if ok_t and not df_t.empty:
+        st.session_state.tarifas = normalizar_df_tarifas(df_t)
+    elif "tarifas" not in st.session_state:
+        st.session_state.tarifas = pd.DataFrame(DATOS_RESPALDO_TARIFAS)
+
+    if ok_r:
+        st.session_state.registros_diarios = normalizar_df_registros(df_r)
+    elif "registros_diarios" not in st.session_state:
+        st.session_state.registros_diarios = pd.DataFrame(columns=COLS_REGISTROS)
+
+    if ok_f:
+        st.session_state.prefactura_q1 = normalizar_df_prefactura(df_f)
+    elif "prefactura_q1" not in st.session_state:
+        st.session_state.prefactura_q1 = pd.DataFrame(columns=COLS_PREFACTURA)
+
+    st.session_state.ultima_sincro = datetime.now().strftime("%H:%M:%S")
+    if mostrar_toast and ok_p:
+        st.toast("Datos sincronizados con Google Sheets.", icon="☁️")
+
+
+# ==============================================================================
+# 4. MOTOR DE CÁLCULO HORARIO, CALENDARIO COLOMBIANO Y CONSOLIDACIÓN
 # ==============================================================================
 def calcular_jornada_automatica(
     fecha_op: date,
@@ -244,9 +434,11 @@ def obtener_quincena_label(fecha_str: str) -> str:
 
 
 def init_state():
-    # Si la sesión viene de una versión anterior sin columna PIN, reinicia limpiamente
     if st.session_state.get("schema_version") != SCHEMA_VERSION:
-        for k in ["auth", "jornada_base", "tarifas", "personal", "registros_diarios", "prefactura_q1"]:
+        for k in [
+            "auth", "jornada_base", "tarifas", "personal",
+            "registros_diarios", "prefactura_q1", "nube_cargada",
+        ]:
             if k in st.session_state:
                 del st.session_state[k]
         st.session_state.schema_version = SCHEMA_VERSION
@@ -257,327 +449,55 @@ def init_state():
     if "jornada_base" not in st.session_state:
         st.session_state.jornada_base = 8.0
 
-    if "tarifas" not in st.session_state:
-        st.session_state.tarifas = pd.DataFrame(DATOS_INICIALES_TARIFAS)
-
-    if "personal" not in st.session_state or "PIN" not in st.session_state.personal.columns:
-        st.session_state.personal = pd.DataFrame(DATOS_INICIALES_PERSONAL)
-
-    if "registros_diarios" not in st.session_state:
-        st.session_state.registros_diarios = pd.DataFrame(
-            [
-                {
-                    "ID_Reg": "REG-001",
-                    "Fecha": "2026-11-25",
-                    "Día": 25,
-                    "Día Semana": "Miércoles",
-                    "Tipo Día": "Ordinario",
-                    "Sede": "Cali Norte",
-                    "Cédula": "1144082310",
-                    "Mensajero": "Carlos Andrés Mejía",
-                    "Vehículo": "Camioneta",
-                    "Ingreso": "07:00",
-                    "Salida Almuerzo": "12:00",
-                    "Regreso Almuerzo": "13:00",
-                    "Salida Turno": "18:15",
-                    "Horas Netas": 10.25,
-                    "Horas Extras": 2.25,
-                    "Horas Dom/Fest": 0.00,
-                    "Validación": "Pendiente Aprobación",
-                    "Observación / Soporte": "Refuerzo despacho ruta norte - planilla #512",
-                },
-                {
-                    "ID_Reg": "REG-002",
-                    "Fecha": "2026-11-25",
-                    "Día": 25,
-                    "Día Semana": "Miércoles",
-                    "Tipo Día": "Ordinario",
-                    "Sede": "Yumbo",
-                    "Cédula": "1006234990",
-                    "Mensajero": "Brayan Alexis Zapata",
-                    "Vehículo": "Moto",
-                    "Ingreso": "07:30",
-                    "Salida Almuerzo": "12:30",
-                    "Regreso Almuerzo": "13:30",
-                    "Salida Turno": "17:30",
-                    "Horas Netas": 9.00,
-                    "Horas Extras": 1.00,
-                    "Horas Dom/Fest": 0.00,
-                    "Validación": "Pendiente Aprobación",
-                    "Observación / Soporte": "Apoyo entregas zona industrial",
-                },
-                {
-                    "ID_Reg": "REG-003",
-                    "Fecha": "2026-11-22",
-                    "Día": 22,
-                    "Día Semana": "Domingo",
-                    "Tipo Día": "Domingo / Festivo",
-                    "Sede": "Cali Norte",
-                    "Cédula": "1144082310",
-                    "Mensajero": "Carlos Andrés Mejía",
-                    "Vehículo": "Camioneta",
-                    "Ingreso": "08:00",
-                    "Salida Almuerzo": "12:00",
-                    "Regreso Almuerzo": "13:00",
-                    "Salida Turno": "16:00",
-                    "Horas Netas": 7.00,
-                    "Horas Extras": 0.00,
-                    "Horas Dom/Fest": 7.00,
-                    "Validación": "Aprobado",
-                    "Observación / Soporte": "Operación dominical autorizada por jefe de bodega",
-                },
-                {
-                    "ID_Reg": "REG-004",
-                    "Fecha": "2026-11-18",
-                    "Día": 18,
-                    "Día Semana": "Miércoles",
-                    "Tipo Día": "Ordinario",
-                    "Sede": "Cali Sur",
-                    "Cédula": "1107094512",
-                    "Mensajero": "Jhonatan Stiven Ortiz",
-                    "Vehículo": "Moto",
-                    "Ingreso": "07:00",
-                    "Salida Almuerzo": "12:00",
-                    "Regreso Almuerzo": "13:00",
-                    "Salida Turno": "17:30",
-                    "Horas Netas": 9.50,
-                    "Horas Extras": 1.50,
-                    "Horas Dom/Fest": 0.00,
-                    "Validación": "Aprobado",
-                    "Observación / Soporte": "Ruta sur completa",
-                },
-                {
-                    "ID_Reg": "REG-005",
-                    "Fecha": "2026-11-16",
-                    "Día": 16,
-                    "Día Semana": "Lunes",
-                    "Tipo Día": "Domingo / Festivo",
-                    "Sede": "Palmira",
-                    "Cédula": "1113678214",
-                    "Mensajero": "Héctor Fabio Valencia",
-                    "Vehículo": "Chopper",
-                    "Ingreso": "08:00",
-                    "Salida Almuerzo": "12:00",
-                    "Regreso Almuerzo": "13:00",
-                    "Salida Turno": "17:00",
-                    "Horas Netas": 8.00,
-                    "Horas Extras": 0.00,
-                    "Horas Dom/Fest": 8.00,
-                    "Validación": "Aprobado",
-                    "Observación / Soporte": "Festivo Independencia de Cartagena",
-                },
-                {
-                    "ID_Reg": "REG-006",
-                    "Fecha": "2026-11-17",
-                    "Día": 17,
-                    "Día Semana": "Martes",
-                    "Tipo Día": "Ordinario",
-                    "Sede": "Tuluá",
-                    "Cédula": "1116254908",
-                    "Mensajero": "Óscar Iván Restrepo",
-                    "Vehículo": "Camioneta",
-                    "Ingreso": "07:00",
-                    "Salida Almuerzo": "12:00",
-                    "Regreso Almuerzo": "13:00",
-                    "Salida Turno": "18:00",
-                    "Horas Netas": 10.00,
-                    "Horas Extras": 2.00,
-                    "Horas Dom/Fest": 0.00,
-                    "Validación": "Aprobado",
-                    "Observación / Soporte": "Refuerzo despacho martes",
-                },
-            ]
-        )
-
-    if "prefactura_q1" not in st.session_state:
-        st.session_state.prefactura_q1 = pd.DataFrame(
-            [
-                {
-                    "Quincena": "01-15 Nov 2026",
-                    "Sede": "Cali Norte",
-                    "Cédula": "1144082310",
-                    "Mensajero": "Carlos Andrés Mejía",
-                    "Vehículo": "Camioneta",
-                    "Vinculación": "Fijo / Planta",
-                    "Días Trabajados": "1,2,3,4,5,6,8,9,10,11,12,13,15",
-                    "Cant. Días": 13,
-                    "Horas Extras": 26.77,
-                    "Días Dom/Fest": 2,
-                    "Horas Dom/Fest": 16.00,
-                    "Valor Liquidado ($)": 4031984,
-                    "Observación Cañaveral (Fabián)": "Validar 2,5 HE del día 08 en ruta norte.",
-                    "Respuesta / Ajuste SERGEM": "Soportado con marcación horaria y planilla #408.",
-                    "Estado Auditoría": "Autorizado",
-                },
-                {
-                    "Quincena": "01-15 Nov 2026",
-                    "Sede": "Cali Sur",
-                    "Cédula": "1107094512",
-                    "Mensajero": "Jhonatan Stiven Ortiz",
-                    "Vehículo": "Moto",
-                    "Vinculación": "Fijo / Planta",
-                    "Días Trabajados": "1,2,3,4,5,6,7,8,9,10,11,12,13,14",
-                    "Cant. Días": 14,
-                    "Horas Extras": 12.50,
-                    "Días Dom/Fest": 1,
-                    "Horas Dom/Fest": 8.00,
-                    "Valor Liquidado ($)": 2158750,
-                    "Observación Cañaveral (Fabián)": "OK conforme.",
-                    "Respuesta / Ajuste SERGEM": "Sin novedad.",
-                    "Estado Auditoría": "Autorizado",
-                },
-                {
-                    "Quincena": "01-15 Nov 2026",
-                    "Sede": "Cali Sur",
-                    "Cédula": "1085312889",
-                    "Mensajero": "Luis Fernando Caicedo",
-                    "Vehículo": "Chopper",
-                    "Vinculación": "Fijo / Planta",
-                    "Días Trabajados": "2,3,4,5,6,8,9,10,11,12,13,15",
-                    "Cant. Días": 12,
-                    "Horas Extras": 18.25,
-                    "Días Dom/Fest": 1,
-                    "Horas Dom/Fest": 8.00,
-                    "Valor Liquidado ($)": 2436550,
-                    "Observación Cañaveral (Fabián)": "Revisar turno dominical del día 08.",
-                    "Respuesta / Ajuste SERGEM": "Validado con marcación de ingreso 08:00 y salida 17:00.",
-                    "Estado Auditoría": "Ajustado",
-                },
-                {
-                    "Quincena": "01-15 Nov 2026",
-                    "Sede": "Yumbo",
-                    "Cédula": "1112456781",
-                    "Mensajero": "Diego Alejandro Rincón",
-                    "Vehículo": "Camioneta",
-                    "Vinculación": "Fijo / Planta",
-                    "Días Trabajados": "1,2,3,4,5,6,8,9,10,11,12,13,14,15",
-                    "Cant. Días": 14,
-                    "Horas Extras": 21.40,
-                    "Días Dom/Fest": 2,
-                    "Horas Dom/Fest": 16.00,
-                    "Valor Liquidado ($)": 4395340,
-                    "Observación Cañaveral (Fabián)": "",
-                    "Respuesta / Ajuste SERGEM": "",
-                    "Estado Auditoría": "Pendiente",
-                },
-                {
-                    "Quincena": "01-15 Nov 2026",
-                    "Sede": "Yumbo",
-                    "Cédula": "1006234990",
-                    "Mensajero": "Brayan Alexis Zapata",
-                    "Vehículo": "Moto",
-                    "Vinculación": "Prestación de Servicios",
-                    "Días Trabajados": "3,4,5,10,11,12",
-                    "Cant. Días": 6,
-                    "Horas Extras": 6.50,
-                    "Días Dom/Fest": 0,
-                    "Horas Dom/Fest": 0.00,
-                    "Valor Liquidado ($)": 942000,
-                    "Observación Cañaveral (Fabián)": "Confirmar si cubrió incapacidad en Yumbo.",
-                    "Respuesta / Ajuste SERGEM": "Sí, reemplazo por incapacidad de ruta Yumbo-02.",
-                    "Estado Auditoría": "Autorizado",
-                },
-                {
-                    "Quincena": "01-15 Nov 2026",
-                    "Sede": "Palmira",
-                    "Cédula": "1113678214",
-                    "Mensajero": "Héctor Fabio Valencia",
-                    "Vehículo": "Chopper",
-                    "Vinculación": "Fijo / Planta",
-                    "Días Trabajados": "1,2,3,4,5,6,8,9,10,11,12,13,15",
-                    "Cant. Días": 13,
-                    "Horas Extras": 15.80,
-                    "Días Dom/Fest": 2,
-                    "Horas Dom/Fest": 16.00,
-                    "Valor Liquidado ($)": 2708840,
-                    "Observación Cañaveral (Fabián)": "",
-                    "Respuesta / Ajuste SERGEM": "",
-                    "Estado Auditoría": "Autorizado",
-                },
-                {
-                    "Quincena": "01-15 Nov 2026",
-                    "Sede": "Jamundí",
-                    "Cédula": "1143890115",
-                    "Mensajero": "Kevin Santiago Mosquera",
-                    "Vehículo": "Moto",
-                    "Vinculación": "Prestación de Servicios",
-                    "Días Trabajados": "2,4,5,9,11,12,14",
-                    "Cant. Días": 7,
-                    "Horas Extras": 8.25,
-                    "Días Dom/Fest": 0,
-                    "Horas Dom/Fest": 0.00,
-                    "Valor Liquidado ($)": 1122650,
-                    "Observación Cañaveral (Fabián)": "Pendiente validar 1,25 HE del día 14.",
-                    "Respuesta / Ajuste SERGEM": "",
-                    "Estado Auditoría": "Con Observación",
-                },
-                {
-                    "Quincena": "01-15 Nov 2026",
-                    "Sede": "Tuluá",
-                    "Cédula": "1116254908",
-                    "Mensajero": "Óscar Iván Restrepo",
-                    "Vehículo": "Camioneta",
-                    "Vinculación": "Fijo / Planta",
-                    "Días Trabajados": "1,2,3,4,5,6,8,9,10,11,12,13,14,15",
-                    "Cant. Días": 14,
-                    "Horas Extras": 19.60,
-                    "Días Dom/Fest": 2,
-                    "Horas Dom/Fest": 16.00,
-                    "Valor Liquidado ($)": 4612240,
-                    "Observación Cañaveral (Fabián)": "OK conforme.",
-                    "Respuesta / Ajuste SERGEM": "Sin novedad.",
-                    "Estado Auditoría": "Autorizado",
-                },
-                {
-                    "Quincena": "01-15 Nov 2026",
-                    "Sede": "Buga",
-                    "Cédula": "1115078432",
-                    "Mensajero": "Sebastián Gómez Vélez",
-                    "Vehículo": "Moto",
-                    "Vinculación": "Fijo / Planta",
-                    "Días Trabajados": "1,2,3,4,5,6,8,9,10,11,12,13",
-                    "Cant. Días": 12,
-                    "Horas Extras": 10.00,
-                    "Días Dom/Fest": 1,
-                    "Horas Dom/Fest": 8.00,
-                    "Valor Liquidado ($)": 1996800,
-                    "Observación Cañaveral (Fabián)": "",
-                    "Respuesta / Ajuste SERGEM": "",
-                    "Estado Auditoría": "Autorizado",
-                },
-                {
-                    "Quincena": "01-15 Nov 2026",
-                    "Sede": "Palmira",
-                    "Cédula": "1061782340",
-                    "Mensajero": "Mauricio Paredes León (Retirado 12-Nov)",
-                    "Vehículo": "Chopper",
-                    "Vinculación": "Prestación de Servicios",
-                    "Días Trabajados": "1,2,3,4,5,8,9,10,11,12",
-                    "Cant. Días": 10,
-                    "Horas Extras": 4.50,
-                    "Días Dom/Fest": 1,
-                    "Horas Dom/Fest": 8.00,
-                    "Valor Liquidado ($)": 1968600,
-                    "Observación Cañaveral (Fabián)": "Liquidación proporcional hasta fecha de corte 12/11.",
-                    "Respuesta / Ajuste SERGEM": "Confirmado, solo se cobran los 10 días laborados antes del retiro.",
-                    "Estado Auditoría": "Autorizado",
-                },
-            ]
-        )
+    if not st.session_state.get("nube_cargada"):
+        sincronizar_todo_desde_nube(mostrar_toast=False)
+        st.session_state.nube_cargada = True
 
 
 init_state()
 
 
-def consolidar_desde_registros_aprobados():
+def existe_turno_duplicado(cedula: str, fecha_str: str) -> bool:
     df_reg = st.session_state.registros_diarios
+    if df_reg.empty:
+        return False
+    ced_limpia = _limpiar_texto_id(cedula)
+    coincidencias = df_reg[
+        (df_reg["Cédula"].apply(_limpiar_texto_id) == ced_limpia)
+        & (df_reg["Fecha"].apply(_normalizar_fecha_str) == fecha_str)
+        & (df_reg["Validación"].astype(str).str.strip() != "Rechazado")
+    ]
+    return not coincidencias.empty
+
+
+def generar_siguiente_id_registro() -> str:
+    df_reg = st.session_state.registros_diarios
+    max_num = 0
+    if not df_reg.empty and "ID_Reg" in df_reg.columns:
+        for val in df_reg["ID_Reg"].astype(str):
+            if val.startswith("REG-"):
+                try:
+                    num = int(val.replace("REG-", ""))
+                    if num > max_num:
+                        max_num = num
+                except ValueError:
+                    pass
+    return f"REG-{max_num + 1:03d}"
+
+
+def consolidar_desde_registros_aprobados() -> pd.DataFrame:
+    df_reg = st.session_state.registros_diarios
+    if df_reg.empty:
+        return pd.DataFrame(columns=COLS_PREFACTURA)
+
     aprobados = df_reg[df_reg["Validación"] == "Aprobado"].copy()
     if aprobados.empty:
-        return pd.DataFrame()
+        return pd.DataFrame(columns=COLS_PREFACTURA)
 
     aprobados["Quincena"] = aprobados["Fecha"].apply(obtener_quincena_label)
     df_tarifas = st.session_state.tarifas
     df_pers = st.session_state.personal
+    df_prev_pref = st.session_state.prefactura_q1
 
     filas = []
     for (quincena, cedula, mensajero, sede, vehiculo), grupo in aprobados.groupby(
@@ -607,6 +527,20 @@ def consolidar_desde_registros_aprobados():
             round((dias_ord * t_dia) + (dias_df * t_df_dia) + (he_total * t_he) + (horas_df * t_df_hora))
         )
 
+        # Preservar observaciones/glosas previas si ya existía esa fila en Prefactura
+        obs_fabian = ""
+        resp_sergem = "Liquidado automáticamente desde marcaciones aprobadas."
+        est_aud = "Pendiente"
+        if not df_prev_pref.empty:
+            prev_match = df_prev_pref[
+                (df_prev_pref["Quincena"] == quincena) & (df_prev_pref["Cédula"] == cedula)
+            ]
+            if not prev_match.empty:
+                obs_fabian = prev_match.iloc[0]["Observación Cañaveral (Fabián)"]
+                if prev_match.iloc[0]["Respuesta / Ajuste SERGEM"]:
+                    resp_sergem = prev_match.iloc[0]["Respuesta / Ajuste SERGEM"]
+                est_aud = prev_match.iloc[0]["Estado Auditoría"]
+
         filas.append(
             {
                 "Quincena": quincena,
@@ -621,16 +555,16 @@ def consolidar_desde_registros_aprobados():
                 "Días Dom/Fest": dias_df,
                 "Horas Dom/Fest": horas_df,
                 "Valor Liquidado ($)": valor_total,
-                "Observación Cañaveral (Fabián)": "",
-                "Respuesta / Ajuste SERGEM": "Liquidado automáticamente desde marcaciones aprobadas.",
-                "Estado Auditoría": "Pendiente",
+                "Observación Cañaveral (Fabián)": obs_fabian,
+                "Respuesta / Ajuste SERGEM": resp_sergem,
+                "Estado Auditoría": est_aud,
             }
         )
-    return pd.DataFrame(filas)
+    return pd.DataFrame(filas, columns=COLS_PREFACTURA)
 
 
 # ==============================================================================
-# 4. GENERADOR DE EXCEL OFICIAL (FORMATO EXACTO CAÑAVERAL)
+# 5. GENERADOR DE EXCEL OFICIAL (FORMATO EXACTO CAÑAVERAL)
 # ==============================================================================
 def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFrame) -> bytes:
     output = io.BytesIO()
@@ -712,18 +646,24 @@ def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFram
 
 
 # ==============================================================================
-# 5. PANTALLA DE INICIO DE SESIÓN (CONTROL DE ACCESO POR PERFIL Y CONTRASEÑA)
+# 6. PANTALLA DE INICIO DE SESIÓN (PRODUCCIÓN)
 # ==============================================================================
 def render_login():
     st.markdown(
         """
         <div class="main-banner">
             <h1>🚚 SERGEM S.A.S. — Portal de Control Horario y Prefacturación Cañaveral</h1>
-            <p>Ingreso seguro por perfil: Marcación diaria de trabajadores, validación de punto y administración gerencial.</p>
+            <p>Plataforma operativa en línea: Marcación diaria de trabajadores, validación de punto y auditoría quincenal.</p>
         </div>
         """,
         unsafe_allow_html=True,
     )
+
+    if not st.session_state.get("nube_conectada", False):
+        st.error(
+            f"⚠️ Sin conexión con Google Sheets ({st.session_state.get('nube_error', 'Verifica APPS_SCRIPT_URL en Secrets')}). "
+            "Revisa la configuración antes de operar."
+        )
 
     col_esp1, col_centro, col_esp2 = st.columns([1, 1.45, 1])
     with col_centro:
@@ -740,18 +680,17 @@ def render_login():
 
         if perfil_login.startswith("👷"):
             with st.form("login_trabajador"):
-                cedula_in = st.text_input("Número de Cédula (sin puntos):", placeholder="Ej. 1144082310")
+                cedula_in = st.text_input("Número de Cédula (sin puntos):", placeholder="Digita tu cédula")
                 pin_in = st.text_input("PIN / Contraseña personal:", type="password", placeholder="4 dígitos")
                 if st.form_submit_button("Ingresar a mi Turno", use_container_width=True, type="primary"):
+                    sincronizar_todo_desde_nube(mostrar_toast=False)
                     df_p = st.session_state.personal
-                    if "PIN" not in df_p.columns:
-                        st.session_state.personal = pd.DataFrame(DATOS_INICIALES_PERSONAL)
-                        df_p = st.session_state.personal
+                    ced_limpia = _limpiar_texto_id(cedula_in.replace(".", ""))
+                    pin_limpio = _limpiar_texto_id(pin_in)
 
-                    ced_limpia = cedula_in.replace(".", "").strip()
                     match = df_p[
-                        (df_p["Cédula"].astype(str).str.replace(".", "", regex=False) == ced_limpia)
-                        & (df_p["PIN"].astype(str) == pin_in.strip())
+                        (df_p["Cédula"].apply(_limpiar_texto_id) == ced_limpia)
+                        & (df_p["PIN"].apply(_limpiar_texto_id) == pin_limpio)
                     ]
                     if match.empty:
                         st.error("Cédula o PIN incorrectos. Verifica con Administración SERGEM.")
@@ -775,10 +714,11 @@ def render_login():
             rol_key, datos_cred = mapa_cred[perfil_login]
 
             with st.form("login_admin"):
-                user_in = st.text_input("Usuario:", value=datos_cred["usuario"])
-                pass_in = st.text_input("Contraseña:", type="password", placeholder="Digita la contraseña del perfil")
+                user_in = st.text_input("Usuario:", placeholder="Digita tu usuario")
+                pass_in = st.text_input("Contraseña:", type="password", placeholder="Digita tu contraseña")
                 if st.form_submit_button("Ingresar al Panel", use_container_width=True, type="primary"):
                     if user_in.strip() == datos_cred["usuario"] and pass_in.strip() == datos_cred["clave"]:
+                        sincronizar_todo_desde_nube(mostrar_toast=False)
                         st.session_state.auth = {
                             "autenticado": True,
                             "rol": rol_key,
@@ -789,24 +729,58 @@ def render_login():
                     else:
                         st.error("Usuario o contraseña incorrectos.")
 
-        with st.expander("🔑 Credenciales de Prueba (Prototipo)"):
-            st.markdown(
-                """
-                * **Trabajador (Carlos Andrés Mejía):** Cédula `1144082310` | PIN `2310`
-                * **Encargado de Punto:** Usuario `supervisor` | Clave `punto2026`
-                * **Administración SERGEM:** Usuario `admin` | Clave `sergem2026`
-                * **Auditoría Cañaveral (Sr. Fabián):** Usuario `fabian` | Clave `canaveral2026`
-                """
+
+# ==============================================================================
+# 7. MÓDULO TRABAJADOR: MARCACIÓN CON CONFIRMACIÓN Y BLOQUEO ANTI-DUPLICADOS
+# ==============================================================================
+@st.dialog("Confirmar Envío de Turno")
+def dialogo_confirmar_turno(registro_pendiente: dict):
+    st.markdown(
+        f"""
+        Verifica los datos antes de guardar en el sistema oficial:
+        - **Colaborador:** {registro_pendiente['Mensajero']}
+        - **Fecha:** {registro_pendiente['Fecha']} ({registro_pendiente['Día Semana']} — {registro_pendiente['Tipo Día']})
+        - **Ingreso / Salida Almuerzo:** `{registro_pendiente['Ingreso']}` a `{registro_pendiente['Salida Almuerzo']}`
+        - **Regreso Almuerzo / Salida Turno:** `{registro_pendiente['Regreso Almuerzo']}` a `{registro_pendiente['Salida Turno']}`
+        - **Horas Netas:** **{registro_pendiente['Horas Netas']:.2f} h** | **Horas Extras:** **{registro_pendiente['Horas Extras']:.2f} h**
+        - **Observación:** {registro_pendiente['Observación / Soporte']}
+        """
+    )
+    c1, c2 = st.columns(2)
+    if c1.button("✅ Sí, Guardar Turno", type="primary", use_container_width=True, key="btn_confirm_modal"):
+        if existe_turno_duplicado(registro_pendiente["Cédula"], registro_pendiente["Fecha"]):
+            st.error("⚠️ Este turno ya fue registrado previamente para esta fecha.")
+            return
+
+        with st.spinner("Guardando turno en Google Sheets..."):
+            res = guardar_fila_nube(
+                "Registros_Diarios",
+                registro_pendiente,
+                usuario=f"Trabajador:{registro_pendiente['Cédula']}",
             )
+        if res.get("ok"):
+            sincronizar_todo_desde_nube(mostrar_toast=False)
+            st.session_state["turno_guardado_ok"] = True
+            st.session_state["obs_trabajador_input"] = ""
+            st.rerun()
+        else:
+            st.error(f"No se pudo guardar: {res.get('error', 'Error de conexión')}")
+
+    if c2.button("✏️ Corregir Datos", use_container_width=True, key="btn_cancel_modal"):
+        st.rerun()
 
 
-# ==============================================================================
-# 6. MÓDULO TRABAJADOR: MARCACIÓN DE 4 HORAS Y CÁLCULO AUTOMÁTICO
-# ==============================================================================
 def render_vista_trabajador():
     cedula_usr = st.session_state.auth["cedula"]
     df_p = st.session_state.personal
-    info_usr = df_p[df_p["Cédula"] == cedula_usr].iloc[0]
+    match_usr = df_p[df_p["Cédula"] == cedula_usr]
+    if match_usr.empty:
+        st.error("No se encontró el perfil del trabajador. Cierra sesión e intenta nuevamente.")
+        return
+    info_usr = match_usr.iloc[0]
+
+    if st.session_state.pop("turno_guardado_ok", False):
+        st.success("✅ Marcación guardada en la nube correctamente. Queda pendiente de aprobación del encargado de punto.")
 
     st.markdown(
         f'<div class="role-strip">👷 <b>Bienvenido, {info_usr["Nombre Completo"]}</b> | '
@@ -820,11 +794,14 @@ def render_vista_trabajador():
     with col_form:
         st.subheader("⏱️ Registrar Horario del Día")
         st.caption(
-            "Digita únicamente las 4 horas de tu jornada. El sistema calcula automáticamente "
-            "el tiempo de almuerzo, tus horas extras y si aplica recargo dominical o festivo."
+            "Digita las 4 horas de tu jornada. El sistema descuenta el almuerzo y liquida "
+            "automáticamente extras y recargos dominicales o festivos."
         )
 
-        fecha_op = st.date_input("Fecha del turno:", value=date(2026, 11, 25))
+        fecha_op = st.date_input("Fecha del turno:", value=date.today(), max_value=date.today())
+        fecha_str = fecha_op.strftime("%Y-%m-%d")
+        ya_registrado = existe_turno_duplicado(cedula_usr, fecha_str)
+
         c1, c2 = st.columns(2)
         h_ing = c1.time_input("1. Hora de Ingreso:", value=time(7, 0))
         h_sal_alm = c2.time_input("2. Salida a Almuerzo:", value=time(12, 0))
@@ -844,15 +821,23 @@ def render_vista_trabajador():
         obs_txt = st.text_input(
             "Observación / Soporte (opcional):",
             placeholder="Ej. Ruta norte completa, apoyo despacho o número de planilla",
+            key="obs_trabajador_input",
         )
 
-        if st.button("✅ Enviar Reporte de Horario", use_container_width=True, type="primary"):
-            nuevo_id = f"REG-{len(st.session_state.registros_diarios) + 1:03d}"
-            nuevo_reg = pd.DataFrame(
-                [
-                    {
-                        "ID_Reg": nuevo_id,
-                        "Fecha": fecha_op.strftime("%Y-%m-%d"),
+        if ya_registrado:
+            st.warning(
+                f"🔒 Ya registraste un turno para el **{fecha_str}**. Si necesitas corregirlo, "
+                "solicita al Encargado de Punto o Administración que lo rechace primero."
+            )
+            st.button("✅ Turno Ya Registrado para esta Fecha", use_container_width=True, disabled=True)
+        else:
+            if st.button("✅ Enviar Reporte de Horario", use_container_width=True, type="primary"):
+                if calc["horas_netas"] <= 0:
+                    st.error("Verifica las horas digitadas: el total de horas netas debe ser mayor a 0.")
+                else:
+                    registro_pendiente = {
+                        "ID_Reg": generar_siguiente_id_registro(),
+                        "Fecha": fecha_str,
                         "Día": fecha_op.day,
                         "Día Semana": calc["dia_semana"],
                         "Tipo Día": calc["tipo_dia"],
@@ -868,52 +853,54 @@ def render_vista_trabajador():
                         "Horas Extras": calc["horas_extras"],
                         "Horas Dom/Fest": calc["horas_recargo_df"],
                         "Validación": "Pendiente Aprobación",
-                        "Observación / Soporte": obs_txt if obs_txt else "Sin novedad",
+                        "Observación / Soporte": obs_txt.strip() if obs_txt.strip() else "Sin novedad",
+                        "Registrado_En": datetime.now().isoformat(),
                     }
-                ]
-            )
-            st.session_state.registros_diarios = pd.concat(
-                [nuevo_reg, st.session_state.registros_diarios], ignore_index=True
-            )
-            st.success("✅ Marcación enviada correctamente. Queda pendiente de visto bueno del encargado del punto.")
-            st.rerun()
+                    dialogo_confirmar_turno(registro_pendiente)
 
     with col_hist:
         st.subheader("📋 Mis Turnos Registrados")
-        mis_regs = st.session_state.registros_diarios[
-            st.session_state.registros_diarios["Cédula"] == cedula_usr
-        ][
-            [
-                "Fecha", "Día Semana", "Tipo Día", "Ingreso", "Salida Almuerzo",
-                "Regreso Almuerzo", "Salida Turno", "Horas Netas", "Horas Extras",
-                "Validación", "Observación / Soporte",
-            ]
-        ]
-        st.dataframe(mis_regs, use_container_width=True, hide_index=True)
+        df_reg = st.session_state.registros_diarios
+        if df_reg.empty:
+            st.info("Aún no tienes turnos registrados.")
+        else:
+            mis_regs = df_reg[df_reg["Cédula"] == cedula_usr][
+                [
+                    "Fecha", "Día Semana", "Tipo Día", "Ingreso", "Salida Almuerzo",
+                    "Regreso Almuerzo", "Salida Turno", "Horas Netas", "Horas Extras",
+                    "Validación", "Observación / Soporte",
+                ]
+            ].sort_values(by="Fecha", ascending=False)
+            st.dataframe(mis_regs, use_container_width=True, hide_index=True)
 
 
 # ==============================================================================
-# 7. MÓDULO ENCARGADO DE PUNTO: VALIDACIÓN DE MARCACIONES DIARIAS
+# 8. MÓDULO ENCARGADO DE PUNTO: VALIDACIÓN DE MARCACIONES DIARIAS
 # ==============================================================================
 def render_vista_encargado_punto():
     st.markdown(
-        '<div class="role-strip">📋 <b>Panel Encargado de Punto</b> — Revisa las marcaciones enviadas por los trabajadores y aprueba los turnos del día antes de pasar a prefacturación.</div>',
+        '<div class="role-strip">📋 <b>Panel Encargado de Punto</b> — Revisa las marcaciones enviadas por los trabajadores y aprueba los turnos antes de pasar a prefacturación.</div>',
         unsafe_allow_html=True,
     )
 
     df_reg = st.session_state.registros_diarios
-    pendientes = df_reg[df_reg["Validación"] == "Pendiente Aprobación"]
+    pendientes = df_reg[df_reg["Validación"] == "Pendiente Aprobación"] if not df_reg.empty else pd.DataFrame()
+    aprobados = df_reg[df_reg["Validación"] == "Aprobado"] if not df_reg.empty else pd.DataFrame()
 
     m1, m2, m3 = st.columns(3)
     m1.metric("⏳ Pendientes por Aprobar", f"{len(pendientes)} registros")
-    m2.metric("✅ Registros Aprobados", f"{len(df_reg[df_reg['Validación'] == 'Aprobado'])} registros")
-    m3.metric("⚡ Horas Extras en Revisión", f"{pendientes['Horas Extras'].sum():.2f} h")
+    m2.metric("✅ Registros Aprobados", f"{len(aprobados)} registros")
+    m3.metric("⚡ Horas Extras en Revisión", f"{pendientes['Horas Extras'].sum() if not pendientes.empty else 0.0:.2f} h")
 
     st.subheader("✅ Bandeja de Validación Diaria")
-    st.caption("Cambia el estado en la columna **Validación** a *Aprobado* o *Rechazado* y guarda los cambios.")
+    st.caption("Cambia el estado en la columna **Validación** a *Aprobado* o *Rechazado* y guarda en Google Sheets.")
+
+    if df_reg.empty:
+        st.info("No hay marcaciones registradas todavía.")
+        return
 
     edit_reg = st.data_editor(
-        st.session_state.registros_diarios,
+        df_reg,
         use_container_width=True,
         hide_index=True,
         column_config={
@@ -929,40 +916,53 @@ def render_vista_encargado_punto():
         disabled=[
             "ID_Reg", "Fecha", "Día", "Día Semana", "Tipo Día", "Sede", "Cédula",
             "Mensajero", "Vehículo", "Ingreso", "Salida Almuerzo", "Regreso Almuerzo",
-            "Salida Turno", "Horas Netas", "Horas Extras", "Horas Dom/Fest",
+            "Salida Turno", "Horas Netas", "Horas Extras", "Horas Dom/Fest", "Registrado_En",
         ],
         key="editor_validacion_punto",
     )
-    st.session_state.registros_diarios = edit_reg
 
-    if st.button("💾 Confirmar Validaciones del Punto", type="primary"):
-        st.success("✅ Validaciones actualizadas. Los turnos aprobados ya están listos para consolidar en Administración.")
+    if st.button("💾 Confirmar y Guardar Validaciones en la Nube", type="primary"):
+        with st.spinner("Actualizando validaciones en Google Sheets..."):
+            res = reemplazar_hoja_nube(
+                "Registros_Diarios",
+                edit_reg,
+                usuario=st.session_state.auth["nombre"],
+            )
+        if res.get("ok"):
+            st.session_state.registros_diarios = edit_reg.copy()
+            st.success("✅ Validaciones guardadas en Google Sheets.")
+        else:
+            st.error(f"Error al guardar validaciones: {res.get('error')}")
 
 
 # ==============================================================================
-# 8. MÓDULOS ADMINISTRACIÓN SERGEM Y AUDITORÍA CAÑAVERAL
+# 9. MÓDULOS ADMINISTRACIÓN SERGEM Y AUDITORÍA CAÑAVERAL
 # ==============================================================================
 def render_kpis_gerenciales():
     df_tot = st.session_state.prefactura_q1
-    total_pres = df_tot["Valor Liquidado ($)"].sum()
-    total_aut = df_tot[df_tot["Estado Auditoría"] == "Autorizado"]["Valor Liquidado ($)"].sum()
-    total_rev = df_tot[df_tot["Estado Auditoría"] != "Autorizado"]["Valor Liquidado ($)"].sum()
-    activos = len(st.session_state.personal[st.session_state.personal["Estado"] == "Activo"])
+    total_pres = df_tot["Valor Liquidado ($)"].sum() if not df_tot.empty else 0
+    total_aut = df_tot[df_tot["Estado Auditoría"] == "Autorizado"]["Valor Liquidado ($)"].sum() if not df_tot.empty else 0
+    total_rev = df_tot[df_tot["Estado Auditoría"] != "Autorizado"]["Valor Liquidado ($)"].sum() if not df_tot.empty else 0
+    df_p = st.session_state.personal
+    activos = len(df_p[df_p["Estado"] == "Activo"]) if not df_p.empty else 0
 
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("💰 Total Prefactura", f"${total_pres:,.0f}")
     pct = (total_aut / total_pres * 100) if total_pres > 0 else 0
     k2.metric("✅ Autorizado Facturar", f"${total_aut:,.0f}", f"{pct:.1f}% aprobado")
-    k3.metric("🔍 En Revisión / Glosas", f"${total_rev:,.0f}", f"{len(df_tot[df_tot['Estado Auditoría'] != 'Autorizado'])} ítems")
-    k4.metric("👥 Personal Activo", f"{activos} colaboradores", "Sin listas rígidas")
+    k3.metric("🔍 En Revisión / Glosas", f"${total_rev:,.0f}", f"{len(df_tot[df_tot['Estado Auditoría'] != 'Autorizado']) if not df_tot.empty else 0} ítems")
+    k4.metric("👥 Personal Activo", f"{activos} colaboradores", "Base en Google Sheets")
 
 
 def render_tab_prefactura(modo_auditor=False):
-    col_f1, col_f2, col_f3 = st.columns([1.2, 1.2, 1.8])
+    df_pref = st.session_state.prefactura_q1
+
+    col_f1, col_f2, col_f3 = st.columns([1.1, 1.1, 2.0])
     with col_f1:
+        sedes_disp = sorted(df_pref["Sede"].unique().tolist()) if not df_pref.empty else []
         filtro_sede = st.selectbox(
             "Filtrar por Sede:",
-            ["Todas las sedes"] + sorted(st.session_state.prefactura_q1["Sede"].unique().tolist()),
+            ["Todas las sedes"] + sedes_disp,
             key=f"f_sede_{modo_auditor}",
         )
     with col_f2:
@@ -973,23 +973,43 @@ def render_tab_prefactura(modo_auditor=False):
         )
     with col_f3:
         if not modo_auditor:
-            if st.button("🔄 Agregar / Recalcular desde Marcaciones Aprobadas (16-31 Nov)", use_container_width=True):
+            if st.button("🔄 Consolidar desde Marcaciones Aprobadas y Guardar", use_container_width=True):
                 df_nuevos = consolidar_desde_registros_aprobados()
                 if not df_nuevos.empty:
-                    base_q1 = st.session_state.prefactura_q1[
-                        st.session_state.prefactura_q1["Quincena"] == "01-15 Nov 2026"
-                    ]
-                    st.session_state.prefactura_q1 = pd.concat([base_q1, df_nuevos], ignore_index=True)
-                    st.success("✅ Corte 16-31 Nov actualizado automáticamente desde las marcaciones aprobadas.")
-                    st.rerun()
+                    with st.spinner("Consolidando y guardando Prefactura en Google Sheets..."):
+                        res = reemplazar_hoja_nube(
+                            "Prefactura",
+                            df_nuevos,
+                            usuario=st.session_state.auth["nombre"],
+                        )
+                    if res.get("ok"):
+                        st.session_state.prefactura_q1 = df_nuevos.copy()
+                        st.success("✅ Prefactura recalculada desde marcaciones aprobadas y guardada en la nube.")
+                        st.rerun()
+                    else:
+                        st.error(f"Error al guardar Prefactura: {res.get('error')}")
                 else:
-                    st.warning("No hay registros aprobados pendientes por consolidar.")
+                    st.warning("No hay registros diarios con estado 'Aprobado' para consolidar.")
 
-    df_view = st.session_state.prefactura_q1.copy()
+    if df_pref.empty:
+        st.info("No hay líneas consolidadas en Prefactura todavía. Aprueba marcaciones diarias y consolida.")
+        return
+
+    df_view = df_pref.copy()
     if filtro_sede != "Todas las sedes":
         df_view = df_view[df_view["Sede"] == filtro_sede]
     if filtro_estado != "Todos":
         df_view = df_view[df_view["Estado Auditoría"] == filtro_estado]
+
+    disabled_cols = [
+        "Quincena", "Sede", "Cédula", "Mensajero", "Vehículo", "Vinculación",
+        "Días Trabajados", "Cant. Días", "Horas Extras", "Días Dom/Fest",
+        "Horas Dom/Fest", "Valor Liquidado ($)",
+    ]
+    if modo_auditor:
+        disabled_cols.append("Respuesta / Ajuste SERGEM")
+    else:
+        disabled_cols.append("Observación Cañaveral (Fabián)")
 
     edited_df = st.data_editor(
         df_view,
@@ -1008,47 +1028,65 @@ def render_tab_prefactura(modo_auditor=False):
             "Observación Cañaveral (Fabián)": st.column_config.TextColumn(width="large"),
             "Respuesta / Ajuste SERGEM": st.column_config.TextColumn(width="large"),
         },
-        disabled=[
-            "Quincena", "Sede", "Cédula", "Mensajero", "Vehículo", "Vinculación",
-            "Días Trabajados", "Cant. Días", "Horas Extras", "Días Dom/Fest",
-            "Horas Dom/Fest", "Valor Liquidado ($)",
-        ],
+        disabled=disabled_cols,
         key=f"ed_pref_{modo_auditor}",
     )
 
-    if filtro_sede == "Todas las sedes" and filtro_estado == "Todos":
-        st.session_state.prefactura_q1 = edited_df.copy()
+    c_save, c_dl, c_info = st.columns([1.2, 1.3, 2.0])
+    with c_save:
+        if st.button("💾 Guardar Glosas / Auditoría", type="primary", use_container_width=True, key=f"sv_pf_{modo_auditor}"):
+            df_actualizado = st.session_state.prefactura_q1.copy()
+            for _, fila_ed in edited_df.iterrows():
+                mask = (df_actualizado["Quincena"] == fila_ed["Quincena"]) & (
+                    df_actualizado["Cédula"] == fila_ed["Cédula"]
+                )
+                df_actualizado.loc[mask, "Observación Cañaveral (Fabián)"] = fila_ed["Observación Cañaveral (Fabián)"]
+                df_actualizado.loc[mask, "Respuesta / Ajuste SERGEM"] = fila_ed["Respuesta / Ajuste SERGEM"]
+                df_actualizado.loc[mask, "Estado Auditoría"] = fila_ed["Estado Auditoría"]
 
-    st.divider()
-    c_b1, c_b2 = st.columns([1.4, 2.6])
-    with c_b1:
+            with st.spinner("Guardando cambios de auditoría en Google Sheets..."):
+                res = reemplazar_hoja_nube(
+                    "Prefactura",
+                    df_actualizado,
+                    usuario=st.session_state.auth["nombre"],
+                )
+            if res.get("ok"):
+                st.session_state.prefactura_q1 = df_actualizado
+                st.success("✅ Observaciones y estados de auditoría guardados en Google Sheets.")
+            else:
+                st.error(f"Error al guardar: {res.get('error')}")
+
+    with c_dl:
         excel_bytes = generar_excel_prefactura(
             st.session_state.prefactura_q1, st.session_state.registros_diarios
         )
         st.download_button(
-            label="📥 Descargar Excel Oficial Cañaveral (.xlsx)",
+            label="📥 Descargar Excel Oficial (.xlsx)",
             data=excel_bytes,
-            file_name="PREFACTURA_SERGEM_CANAVERAL_NOV2026.xlsx",
+            file_name=f"PREFACTURA_SERGEM_CANAVERAL_{date.today().strftime('%Y%m%d')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            type="primary",
             use_container_width=True,
             key=f"dl_{modo_auditor}",
         )
-    with c_b2:
-        st.info(
-            "Incluye hoja **Prefactura_Quincenal** (días separados por comas `1,2,3...`, horas extras decimales, "
-            "dominicales/festivos y glosas) + hoja **Respaldo_Auditoria_Diaria** con marcaciones horarias y día de la semana."
+    with c_info:
+        st.caption(
+            "Exporta **Prefactura_Quincenal** (días separados por comas, horas extras y glosas) + "
+            "**Respaldo_Auditoria_Diaria** con las 4 marcaciones horarias."
         )
 
 
 def render_tab_estadisticas_dias():
     st.subheader("📊 Estadística Operativa por Día de la Semana")
     st.caption(
-        "Permite identificar qué días de la semana (Lunes a Domingo) presentan mayor demanda de turnos, "
-        "apoyos y horas extras sin limitar los refuerzos únicamente a los miércoles."
+        "Identifica qué días de la semana (Lunes a Domingo) presentan mayor demanda de turnos, "
+        "apoyos y horas extras sin limitar los refuerzos a un solo día fijo."
     )
 
     df_reg = st.session_state.registros_diarios.copy()
+    if df_reg.empty:
+        st.info("Aún no hay registros diarios suficientes para calcular estadísticas.")
+        return
+
     resumen_dias = (
         df_reg.groupby("Día Semana", as_index=False)
         .agg(
@@ -1057,7 +1095,9 @@ def render_tab_estadisticas_dias():
             Total_Horas_Extras=("Horas Extras", "sum"),
         )
     )
-    resumen_dias["Orden"] = resumen_dias["Día Semana"].apply(lambda d: DIAS_SEMANA_ES.index(d))
+    resumen_dias["Orden"] = resumen_dias["Día Semana"].apply(
+        lambda d: DIAS_SEMANA_ES.index(d) if d in DIAS_SEMANA_ES else 99
+    )
     resumen_dias = resumen_dias.sort_values("Orden").drop(columns=["Orden"])
 
     c1, c2 = st.columns([1.2, 1.8])
@@ -1070,11 +1110,12 @@ def render_tab_estadisticas_dias():
 def render_tab_personal():
     st.subheader("👥 Gestión Dinámica de Personal y Accesos (PIN)")
     st.caption(
-        "Al crear un colaborador se le asigna su PIN de acceso celular. Si alguien se retira, "
-        "se liquida con fecha de corte sin alterar los históricos anteriores."
+        "Cada cambio se guarda automáticamente en la pestaña **Personal** de Google Sheets. "
+        "Los retiros con fecha de corte conservan intactos los registros históricos."
     )
 
     col_alta, col_retiro = st.columns(2)
+    sedes_opciones = sorted(st.session_state.tarifas["Sede"].unique().tolist())
 
     with col_alta:
         with st.expander("➕ Registrar Nuevo Ingreso (Fijo o Servicios)", expanded=True):
@@ -1083,60 +1124,79 @@ def render_tab_personal():
                 cedula_in = c1.text_input("Cédula (sin puntos):", placeholder="Ej. 1144555222")
                 nombre_in = c2.text_input("Nombre Completo:", placeholder="Ej. Juan Camilo Torres")
                 c3, c4 = st.columns(2)
-                sede_in = c3.selectbox("Sede:", sorted(st.session_state.tarifas["Sede"].unique().tolist()))
+                sede_in = c3.selectbox("Sede:", sedes_opciones)
                 veh_in = c4.selectbox("Vehículo:", ["Moto", "Camioneta", "Chopper"])
                 c5, c6, c7 = st.columns(3)
                 vinc_in = c5.selectbox("Modalidad:", ["Fijo / Planta", "Prestación de Servicios"])
                 pin_in = c6.text_input("PIN Celular (4 dígitos):", placeholder="Ej. 5222")
-                fecha_in = c7.date_input("Fecha Ingreso:", value=date(2026, 11, 25))
+                fecha_in = c7.date_input("Fecha Ingreso:", value=date.today())
 
-                if st.form_submit_button("💾 Activar Colaborador", use_container_width=True, type="primary"):
-                    if cedula_in and nombre_in:
-                        ced_limpia = cedula_in.replace(".", "").strip()
-                        pin_final = pin_in.strip() if pin_in.strip() else ced_limpia[-4:]
-                        nuevo_id = f"SG-{101 + len(st.session_state.personal)}"
-                        fila_nueva = pd.DataFrame(
-                            [
-                                {
-                                    "ID": nuevo_id,
-                                    "Cédula": ced_limpia,
-                                    "PIN": pin_final,
-                                    "Nombre Completo": nombre_in.strip(),
-                                    "Sede": sede_in,
-                                    "Vehículo": veh_in,
-                                    "Vinculación": vinc_in,
-                                    "Estado": "Activo",
-                                    "Fecha Ingreso": fecha_in.strftime("%Y-%m-%d"),
-                                    "Fecha Corte": "",
-                                }
-                            ]
-                        )
-                        st.session_state.personal = pd.concat(
-                            [fila_nueva, st.session_state.personal], ignore_index=True
-                        )
-                        st.success(f"✅ {nombre_in} activado con PIN `{pin_final}`.")
-                        st.rerun()
+                if st.form_submit_button("💾 Activar Colaborador en Google Sheets", use_container_width=True, type="primary"):
+                    if cedula_in.strip() and nombre_in.strip():
+                        ced_limpia = _limpiar_texto_id(cedula_in.replace(".", ""))
+                        df_actual = st.session_state.personal
+                        if not df_actual.empty and ced_limpia in df_actual["Cédula"].values:
+                            st.error("Ya existe un colaborador con esa cédula en la base maestra.")
+                        else:
+                            pin_final = pin_in.strip() if pin_in.strip() else ced_limpia[-4:]
+                            nuevo_id = f"SG-{101 + len(df_actual)}"
+                            nueva_fila = {
+                                "ID": nuevo_id,
+                                "Cédula": ced_limpia,
+                                "PIN": pin_final,
+                                "Nombre Completo": nombre_in.strip(),
+                                "Sede": sede_in,
+                                "Vehículo": veh_in,
+                                "Vinculación": vinc_in,
+                                "Estado": "Activo",
+                                "Fecha Ingreso": fecha_in.strftime("%Y-%m-%d"),
+                                "Fecha Corte": "",
+                            }
+                            with st.spinner("Guardando colaborador en Google Sheets..."):
+                                res = guardar_fila_nube(
+                                    "Personal",
+                                    nueva_fila,
+                                    usuario=st.session_state.auth["nombre"],
+                                )
+                            if res.get("ok"):
+                                sincronizar_todo_desde_nube(mostrar_toast=False)
+                                st.success(f"✅ {nombre_in} activado en Google Sheets con PIN `{pin_final}`.")
+                                st.rerun()
+                            else:
+                                st.error(f"Error al guardar colaborador: {res.get('error')}")
                     else:
                         st.error("Ingresa cédula y nombre completo.")
 
     with col_retiro:
         with st.expander("🚪 Liquidar / Retirar Personal con Fecha de Corte", expanded=True):
-            activos_lista = st.session_state.personal[st.session_state.personal["Estado"] == "Activo"]["Nombre Completo"].tolist()
+            df_p = st.session_state.personal
+            activos_lista = df_p[df_p["Estado"] == "Activo"]["Nombre Completo"].tolist() if not df_p.empty else []
             with st.form("form_retiro"):
-                persona_ret = st.selectbox("Colaborador activo:", activos_lista)
-                fecha_corte_ret = st.date_input("Fecha de corte / liquidación:", value=date(2026, 11, 25))
+                persona_ret = st.selectbox("Colaborador activo:", activos_lista if activos_lista else ["Sin activos"])
+                fecha_corte_ret = st.date_input("Fecha de corte / liquidación:", value=date.today())
                 st.text_input("Motivo de retiro (opcional):", placeholder="Ej. Fin de reemplazo")
 
                 if st.form_submit_button("🔒 Marcar como Liquidado / Retirado", use_container_width=True, type="primary"):
-                    idx = st.session_state.personal[
-                        st.session_state.personal["Nombre Completo"] == persona_ret
-                    ].index
-                    st.session_state.personal.loc[idx, "Estado"] = "Liquidado / Retirado"
-                    st.session_state.personal.loc[idx, "Fecha Corte"] = fecha_corte_ret.strftime("%Y-%m-%d")
-                    st.warning(f"🔒 {persona_ret} retirado con corte al {fecha_corte_ret}.")
-                    st.rerun()
+                    if activos_lista:
+                        df_upd = st.session_state.personal.copy()
+                        idx = df_upd[df_upd["Nombre Completo"] == persona_ret].index
+                        df_upd.loc[idx, "Estado"] = "Liquidado / Retirado"
+                        df_upd.loc[idx, "Fecha Corte"] = fecha_corte_ret.strftime("%Y-%m-%d")
 
-    st.markdown("**Base Maestra Actualizada (Activos e Históricos):**")
+                        with st.spinner("Actualizando retiro en Google Sheets..."):
+                            res = reemplazar_hoja_nube(
+                                "Personal",
+                                df_upd,
+                                usuario=st.session_state.auth["nombre"],
+                            )
+                        if res.get("ok"):
+                            st.session_state.personal = df_upd
+                            st.warning(f"🔒 {persona_ret} retirado con corte al {fecha_corte_ret}.")
+                            st.rerun()
+                        else:
+                            st.error(f"Error al actualizar retiro: {res.get('error')}")
+
+    st.markdown("**Base Maestra Actualizada (Sincronizada con Google Sheets):**")
     st.dataframe(st.session_state.personal, use_container_width=True, hide_index=True)
 
 
@@ -1153,7 +1213,7 @@ def render_tab_tarifas():
         )
     with c_j2:
         st.caption(
-            "A partir de estas horas netas diarias (ya descontado el almuerzo), el sistema empieza a liquidar "
+            "A partir de estas horas netas diarias (descontado el almuerzo), el sistema liquida "
             "automáticamente **Horas Extras**. Los domingos y festivos aplican tarifa fija + recargo horario."
         )
 
@@ -1170,11 +1230,97 @@ def render_tab_tarifas():
         },
         key="editor_tarifas_admin",
     )
-    st.session_state.tarifas = tarifas_editadas
+
+    if st.button("💾 Guardar Tarifas en Google Sheets", type="primary"):
+        tarifas_limpias = normalizar_df_tarifas(tarifas_editadas)
+        with st.spinner("Guardando matriz de tarifas en Google Sheets..."):
+            res = reemplazar_hoja_nube(
+                "Tarifas",
+                tarifas_limpias,
+                usuario=st.session_state.auth["nombre"],
+            )
+        if res.get("ok"):
+            st.session_state.tarifas = tarifas_limpias
+            st.success("✅ Tarifas actualizadas en Google Sheets.")
+        else:
+            st.error(f"Error al guardar tarifas: {res.get('error')}")
+
+
+def render_tab_digitacion_rapida():
+    st.subheader("⚡ Digitación Rápida Administrativa (Contingencia / Planillas Físicas)")
+    st.caption(
+        "Permite registrar turnos de cualquier mensajero directamente desde Administración "
+        "(ideal para cargar planillas físicas del corte antes del arranque en vivo de los celulares)."
+    )
+
+    df_p = st.session_state.personal
+    if df_p.empty:
+        st.warning("Primero registra trabajadores en la pestaña Personal.")
+        return
+
+    opciones_pers = {
+        f"{row['Nombre Completo']} ({row['Cédula']} - {row['Sede']})": row
+        for _, row in df_p.iterrows()
+    }
+
+    with st.form("form_digitacion_admin", clear_on_submit=False):
+        sel_label = st.selectbox("Selecciona el Mensajero:", list(opciones_pers.keys()))
+        c1, c2, c3, c4, c5 = st.columns(5)
+        f_turno = c1.date_input("Fecha:", value=date.today(), key="adm_f_turno")
+        h_in = c2.time_input("Ingreso:", value=time(7, 0), key="adm_h_in")
+        h_sa = c3.time_input("Salida Alm.:", value=time(12, 0), key="adm_h_sa")
+        h_ra = c4.time_input("Regreso Alm.:", value=time(13, 0), key="adm_h_ra")
+        h_out = c5.time_input("Salida Turno:", value=time(17, 0), key="adm_h_out")
+
+        c_obs, c_est = st.columns([2.2, 1])
+        obs_adm = c_obs.text_input("Observación / Planilla:", placeholder="Ej. Cargado desde planilla física #104")
+        est_adm = c_est.selectbox("Estado inicial:", ["Aprobado", "Pendiente Aprobación"])
+
+        if st.form_submit_button("💾 Guardar Turno en Google Sheets", type="primary", use_container_width=True):
+            persona = opciones_pers[sel_label]
+            f_str = f_turno.strftime("%Y-%m-%d")
+            if existe_turno_duplicado(persona["Cédula"], f_str):
+                st.error(f"⚠️ Ya existe un turno registrado para {persona['Nombre Completo']} en la fecha {f_str}.")
+            else:
+                calc = calcular_jornada_automatica(
+                    f_turno, h_in, h_sa, h_ra, h_out, st.session_state.jornada_base
+                )
+                fila = {
+                    "ID_Reg": generar_siguiente_id_registro(),
+                    "Fecha": f_str,
+                    "Día": f_turno.day,
+                    "Día Semana": calc["dia_semana"],
+                    "Tipo Día": calc["tipo_dia"],
+                    "Sede": persona["Sede"],
+                    "Cédula": persona["Cédula"],
+                    "Mensajero": persona["Nombre Completo"],
+                    "Vehículo": persona["Vehículo"],
+                    "Ingreso": h_in.strftime("%H:%M"),
+                    "Salida Almuerzo": h_sa.strftime("%H:%M"),
+                    "Regreso Almuerzo": h_ra.strftime("%H:%M"),
+                    "Salida Turno": h_out.strftime("%H:%M"),
+                    "Horas Netas": calc["horas_netas"],
+                    "Horas Extras": calc["horas_extras"],
+                    "Horas Dom/Fest": calc["horas_recargo_df"],
+                    "Validación": est_adm,
+                    "Observación / Soporte": obs_adm.strip() if obs_adm.strip() else "Cargado por Administración",
+                    "Registrado_En": datetime.now().isoformat(),
+                }
+                with st.spinner("Guardando turno en Google Sheets..."):
+                    res = guardar_fila_nube(
+                        "Registros_Diarios",
+                        fila,
+                        usuario=st.session_state.auth["nombre"],
+                    )
+                if res.get("ok"):
+                    sincronizar_todo_desde_nube(mostrar_toast=False)
+                    st.success(f"✅ Turno de {persona['Nombre Completo']} ({f_str}) guardado en Google Sheets.")
+                else:
+                    st.error(f"Error al guardar: {res.get('error')}")
 
 
 # ==============================================================================
-# 9. CONTROLADOR PRINCIPAL DE SESIÓN Y VISTAS
+# 10. CONTROLADOR PRINCIPAL DE SESIÓN Y VISTAS
 # ==============================================================================
 if not st.session_state.auth["autenticado"]:
     render_login()
@@ -1182,13 +1328,24 @@ else:
     with st.sidebar:
         st.markdown("### 🏢 SERGEM — Cañaveral")
         st.success(f"👤 **{st.session_state.auth['nombre']}**")
-        if st.button("🚪 Cerrar Sesión", use_container_width=True):
+
+        c_sb1, c_sb2 = st.columns(2)
+        if c_sb1.button("🔄 Sincronizar", use_container_width=True):
+            sincronizar_todo_desde_nube(mostrar_toast=True)
+            st.rerun()
+        if c_sb2.button("🚪 Salir", use_container_width=True):
             st.session_state.auth = {"autenticado": False, "rol": None, "nombre": None, "cedula": None}
             st.rerun()
+
+        if st.session_state.get("nube_conectada"):
+            st.caption(f"🟢 Conectado a Google Sheets ({st.session_state.get('ultima_sincro', '')})")
+        else:
+            st.caption("🔴 Sin conexión con Google Sheets")
+
         st.divider()
         st.info(
-            "⏱️ **Cálculo automático:** El trabajador solo marca sus 4 horas; el sistema liquida extras, "
-            "festivos y día de la semana."
+            "⏱️ **Cálculo automático:** El trabajador marca sus 4 horas; el sistema liquida extras, "
+            "festivos y día de la semana en Google Sheets."
         )
         st.caption("Desarrollado por **Gestión Logik**")
 
@@ -1201,7 +1358,7 @@ else:
                 <span class="badge-pill">⏱️ 4 Marcaciones Horarias</span>
                 <span class="badge-pill">📅 Festivos Automáticos CO</span>
                 <span class="badge-pill">📊 Estadística por Día</span>
-                <span class="badge-pill">🔒 Acceso por Contraseña</span>
+                <span class="badge-pill">☁️ Google Sheets en Vivo</span>
             </div>
         </div>
         """,
@@ -1218,18 +1375,19 @@ else:
 
     elif rol_actual == "admin_sergem":
         st.markdown(
-            '<div class="role-strip">🔐 <b>Panel Administración SERGEM</b> — Control total de prefacturación, validación de turnos, personal dinámico, tarifas y estadísticas.</div>',
+            '<div class="role-strip">🔐 <b>Panel Administración SERGEM</b> — Control total de prefacturación, validación de turnos, digitación rápida, personal dinámico y tarifas.</div>',
             unsafe_allow_html=True,
         )
         render_kpis_gerenciales()
         st.write("")
-        t1, t2, t3, t4, t5 = st.tabs(
+        t1, t2, t3, t4, t5, t6 = st.tabs(
             [
                 "📊 1. Prefactura y Glosas",
                 "✅ 2. Marcaciones Diarias",
-                "📈 3. Estadística por Día",
-                "👥 4. Personal y PIN",
-                "💲 5. Tarifas y Jornada",
+                "⚡ 3. Digitación Rápida",
+                "📈 4. Estadística por Día",
+                "👥 5. Personal y PIN",
+                "💲 6. Tarifas y Jornada",
             ]
         )
         with t1:
@@ -1237,10 +1395,12 @@ else:
         with t2:
             render_vista_encargado_punto()
         with t3:
-            render_tab_estadisticas_dias()
+            render_tab_digitacion_rapida()
         with t4:
-            render_tab_personal()
+            render_tab_estadisticas_dias()
         with t5:
+            render_tab_personal()
+        with t6:
             render_tab_tarifas()
 
     elif rol_actual == "auditor_canaveral":
