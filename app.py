@@ -10,7 +10,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, CONEXIÓN GOOGLE SHEETS Y REGLAS DE NEGOCIO
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.1_produccion_completa"
+SCHEMA_VERSION = "v3.2_produccion_white_label"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 # Festivos oficiales en Colombia (2026)
@@ -67,7 +67,7 @@ RESPALDO_USUARIOS_ADMIN = [
 DIAS_SEMANA_ES = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
 
 # ==============================================================================
-# 2. CONFIGURACIÓN DE PÁGINA Y ESTILOS CORPORATIVOS
+# 2. CONFIGURACIÓN DE PÁGINA Y ESTILOS CORPORATIVOS (OCULTA UI DE STREAMLIT)
 # ==============================================================================
 st.set_page_config(
     page_title="SERGEM | Control Operativo y Prefacturación Cañaveral",
@@ -79,9 +79,43 @@ st.set_page_config(
 st.markdown(
     """
     <style>
+    /* =========================================================================
+       OCULTAR ELEMENTOS NATIVOS DE STREAMLIT (Header, Stop, Share, GitHub, Footer)
+       ========================================================================= */
+    #MainMenu {visibility: hidden !important; display: none !important;}
+    footer {visibility: hidden !important; display: none !important;}
+    header[data-testid="stHeader"] {
+        background: transparent !important;
+        height: 0px !important;
+        visibility: hidden !important;
+    }
+    [data-testid="stToolbar"],
+    [data-testid="stDecoration"],
+    [data-testid="stStatusWidget"],
+    .stDeployButton,
+    button[title="View fullscreen"],
+    div[data-testid="stAppDeployButton"],
+    div[class*="viewerBadge"] {
+        display: none !important;
+        visibility: hidden !important;
+    }
+    /* Asegurar que el botón de expandir/colapsar sidebar siga accesible si se requiere */
+    button[data-testid="stSidebarCollapseButton"],
+    div[data-testid="collapsedControl"] {
+        visibility: visible !important;
+        display: flex !important;
+        z-index: 9999 !important;
+    }
+
+    /* =========================================================================
+       ESTILOS CORPORATIVOS SERGEM
+       ========================================================================= */
     .stApp {
         background-color: #F4F7FA !important;
         color: #1A202C !important;
+    }
+    .block-container {
+        padding-top: 1.5rem !important;
     }
     section[data-testid="stSidebar"] {
         background-color: #FFFFFF !important;
@@ -131,6 +165,19 @@ st.markdown(
         margin-bottom: 1rem;
         color: #1A365D !important;
         font-size: 0.9rem;
+    }
+    .login-loading-box {
+        background-color: #EBF8FF;
+        border: 1px solid #90CDF4;
+        border-left: 5px solid #0F2942;
+        color: #0F2942 !important;
+        padding: 0.85rem 1rem;
+        border-radius: 8px;
+        font-weight: 600;
+        font-size: 0.95rem;
+        text-align: center;
+        margin-top: 0.75rem;
+        box-shadow: 0 2px 6px rgba(15, 41, 66, 0.08);
     }
     div[data-testid="stMetric"] {
         background-color: #FFFFFF !important;
@@ -671,7 +718,7 @@ def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFram
 
 
 # ==============================================================================
-# 6. PANTALLA DE INICIO DE SESIÓN (4 PERFILES DESDE GOOGLE SHEETS)
+# 6. PANTALLA DE INICIO DE SESIÓN (4 PERFILES + INDICADOR VISUAL DE CARGA)
 # ==============================================================================
 def render_login():
     st.markdown(
@@ -707,7 +754,14 @@ def render_login():
             with st.form("login_trabajador"):
                 cedula_in = st.text_input("Número de Cédula (sin puntos):", placeholder="Digita tu cédula")
                 pin_in = st.text_input("PIN / Contraseña personal:", type="password", placeholder="4 dígitos")
-                if st.form_submit_button("Ingresar a mi Turno", use_container_width=True, type="primary"):
+                submit_trab = st.form_submit_button("Ingresar a mi Turno", use_container_width=True, type="primary")
+                estado_login_placeholder = st.empty()
+
+                if submit_trab:
+                    estado_login_placeholder.markdown(
+                        '<div class="login-loading-box">⏳ Ingresando al sistema, por favor espere...</div>',
+                        unsafe_allow_html=True,
+                    )
                     sincronizar_todo_desde_nube(mostrar_toast=False)
                     df_p = st.session_state.personal
                     ced_limpia = _limpiar_texto_id(cedula_in.replace(".", ""))
@@ -718,8 +772,10 @@ def render_login():
                         & (df_p["PIN"].apply(_limpiar_texto_id) == pin_limpio)
                     ]
                     if match.empty:
+                        estado_login_placeholder.empty()
                         st.error("Cédula o PIN incorrectos. Verifica con Administración SERGEM.")
                     elif match.iloc[0]["Estado"] != "Activo":
+                        estado_login_placeholder.empty()
                         st.warning("Este usuario figura como Liquidado / Retirado y no puede registrar turnos.")
                     else:
                         st.session_state.auth = {
@@ -742,7 +798,14 @@ def render_login():
             with st.form("login_admin"):
                 user_in = st.text_input("Usuario:", placeholder="Digita tu usuario")
                 pass_in = st.text_input("Contraseña:", type="password", placeholder="Digita tu contraseña")
-                if st.form_submit_button("Ingresar al Panel", use_container_width=True, type="primary"):
+                submit_adm = st.form_submit_button("Ingresar al Panel", use_container_width=True, type="primary")
+                estado_login_placeholder = st.empty()
+
+                if submit_adm:
+                    estado_login_placeholder.markdown(
+                        '<div class="login-loading-box">⏳ Ingresando al sistema, por favor espere...</div>',
+                        unsafe_allow_html=True,
+                    )
                     sincronizar_todo_desde_nube(mostrar_toast=False)
                     df_u = st.session_state.usuarios_admin
                     match_u = df_u[
@@ -751,8 +814,10 @@ def render_login():
                         & (df_u["Clave"] == pass_in.strip())
                     ]
                     if match_u.empty:
+                        estado_login_placeholder.empty()
                         st.error("Usuario o contraseña incorrectos para el perfil seleccionado.")
                     elif match_u.iloc[0]["Estado"] != "Activo":
+                        estado_login_placeholder.empty()
                         st.warning("Este usuario administrativo se encuentra Inactivo.")
                     else:
                         st.session_state.auth = {
@@ -787,18 +852,23 @@ def dialogo_confirmar_turno(registro_pendiente: dict):
             st.error("⚠️ Este turno ya fue registrado previamente para esta fecha.")
             return
 
-        with st.spinner("Guardando turno en Google Sheets..."):
-            res = guardar_fila_nube(
-                "Registros_Diarios",
-                registro_pendiente,
-                usuario=f"Trabajador:{registro_pendiente['Cédula']}",
-            )
+        msg_guardando = st.empty()
+        msg_guardando.markdown(
+            '<div class="login-loading-box">⏳ Guardando marcación en el sistema, por favor espere...</div>',
+            unsafe_allow_html=True,
+        )
+        res = guardar_fila_nube(
+            "Registros_Diarios",
+            registro_pendiente,
+            usuario=f"Trabajador:{registro_pendiente['Cédula']}",
+        )
         if res.get("ok"):
             sincronizar_todo_desde_nube(mostrar_toast=False)
             st.session_state["turno_guardado_ok"] = True
             st.session_state["obs_trabajador_input"] = ""
             st.rerun()
         else:
+            msg_guardando.empty()
             st.error(f"No se pudo guardar: {res.get('error', 'Error de conexión')}")
 
     if c2.button("✏️ Corregir Datos", use_container_width=True, key="btn_cancel_modal"):
@@ -940,7 +1010,7 @@ def render_vista_encargado_punto():
     m3.metric("⚡ Horas Extras en Revisión", f"{pendientes['Horas Extras'].sum() if not pendientes.empty else 0.0:.2f} h")
 
     st.subheader("✅ Bandeja de Validación Diaria")
-    st.caption("Cambia el estado en la columna **Validación** a *Aprobado* o *Rechazado* y guarda en Google Sheets.")
+    st.caption("Cambia el estado en la columna **Validación** a *Aprobado* o *Rechazado* y guarda los cambios.")
 
     edit_reg = st.data_editor(
         df_reg,
@@ -964,22 +1034,27 @@ def render_vista_encargado_punto():
         key="editor_validacion_punto",
     )
 
-    if st.button("💾 Confirmar y Guardar Validaciones en la Nube", type="primary"):
+    if st.button("💾 Confirmar y Guardar Validaciones", type="primary"):
         df_maestro_upd = st.session_state.registros_diarios.copy()
         for _, fila_ed in edit_reg.iterrows():
             mask = df_maestro_upd["ID_Reg"] == fila_ed["ID_Reg"]
             df_maestro_upd.loc[mask, "Validación"] = fila_ed["Validación"]
             df_maestro_upd.loc[mask, "Observación / Soporte"] = fila_ed["Observación / Soporte"]
 
-        with st.spinner("Actualizando validaciones en Google Sheets..."):
-            res = reemplazar_hoja_nube(
-                "Registros_Diarios",
-                df_maestro_upd,
-                usuario=st.session_state.auth["nombre"],
-            )
+        aviso = st.empty()
+        aviso.markdown(
+            '<div class="login-loading-box">⏳ Guardando validaciones, por favor espere...</div>',
+            unsafe_allow_html=True,
+        )
+        res = reemplazar_hoja_nube(
+            "Registros_Diarios",
+            df_maestro_upd,
+            usuario=st.session_state.auth["nombre"],
+        )
+        aviso.empty()
         if res.get("ok"):
             st.session_state.registros_diarios = df_maestro_upd
-            st.success("✅ Validaciones guardadas en Google Sheets.")
+            st.success("✅ Validaciones guardadas correctamente.")
         else:
             st.error(f"Error al guardar validaciones: {res.get('error')}")
 
@@ -1000,7 +1075,7 @@ def render_kpis_gerenciales():
     pct = (total_aut / total_pres * 100) if total_pres > 0 else 0
     k2.metric("✅ Autorizado Facturar", f"${total_aut:,.0f}", f"{pct:.1f}% aprobado")
     k3.metric("🔍 En Revisión / Glosas", f"${total_rev:,.0f}", f"{len(df_tot[df_tot['Estado Auditoría'] != 'Autorizado']) if not df_tot.empty else 0} ítems")
-    k4.metric("👥 Personal Activo", f"{activos} colaboradores", "Base en Google Sheets")
+    k4.metric("👥 Personal Activo", f"{activos} colaboradores", "Base en línea")
 
 
 def render_tab_prefactura(modo_auditor=False):
@@ -1025,15 +1100,20 @@ def render_tab_prefactura(modo_auditor=False):
             if st.button("🔄 Consolidar desde Marcaciones Aprobadas y Guardar", use_container_width=True):
                 df_nuevos = consolidar_desde_registros_aprobados()
                 if not df_nuevos.empty:
-                    with st.spinner("Consolidando y guardando Prefactura en Google Sheets..."):
-                        res = reemplazar_hoja_nube(
-                            "Prefactura",
-                            df_nuevos,
-                            usuario=st.session_state.auth["nombre"],
-                        )
+                    aviso = st.empty()
+                    aviso.markdown(
+                        '<div class="login-loading-box">⏳ Consolidando y guardando prefactura, por favor espere...</div>',
+                        unsafe_allow_html=True,
+                    )
+                    res = reemplazar_hoja_nube(
+                        "Prefactura",
+                        df_nuevos,
+                        usuario=st.session_state.auth["nombre"],
+                    )
+                    aviso.empty()
                     if res.get("ok"):
                         st.session_state.prefactura_q1 = df_nuevos.copy()
-                        st.success("✅ Prefactura recalculada desde marcaciones aprobadas y guardada en la nube.")
+                        st.success("✅ Prefactura recalculada desde marcaciones aprobadas.")
                         st.rerun()
                     else:
                         st.error(f"Error al guardar Prefactura: {res.get('error')}")
@@ -1093,15 +1173,20 @@ def render_tab_prefactura(modo_auditor=False):
                 df_actualizado.loc[mask, "Respuesta / Ajuste SERGEM"] = fila_ed["Respuesta / Ajuste SERGEM"]
                 df_actualizado.loc[mask, "Estado Auditoría"] = fila_ed["Estado Auditoría"]
 
-            with st.spinner("Guardando cambios de auditoría en Google Sheets..."):
-                res = reemplazar_hoja_nube(
-                    "Prefactura",
-                    df_actualizado,
-                    usuario=st.session_state.auth["nombre"],
-                )
+            aviso = st.empty()
+            aviso.markdown(
+                '<div class="login-loading-box">⏳ Guardando cambios de auditoría, por favor espere...</div>',
+                unsafe_allow_html=True,
+            )
+            res = reemplazar_hoja_nube(
+                "Prefactura",
+                df_actualizado,
+                usuario=st.session_state.auth["nombre"],
+            )
+            aviso.empty()
             if res.get("ok"):
                 st.session_state.prefactura_q1 = df_actualizado
-                st.success("✅ Observaciones y estados de auditoría guardados en Google Sheets.")
+                st.success("✅ Observaciones y estados de auditoría guardados.")
             else:
                 st.error(f"Error al guardar: {res.get('error')}")
 
@@ -1159,7 +1244,7 @@ def render_tab_estadisticas_dias():
 def render_tab_personal():
     st.subheader("👥 Gestión Dinámica de Personal Operativo (PIN)")
     st.caption(
-        "Cada cambio se guarda automáticamente en la pestaña **Personal** de Google Sheets. "
+        "Cada cambio se guarda automáticamente en la base maestra. "
         "Los retiros con fecha de corte conservan intactos los registros históricos."
     )
 
@@ -1180,7 +1265,7 @@ def render_tab_personal():
                 pin_in = c6.text_input("PIN Celular (4 dígitos):", placeholder="Ej. 5222")
                 fecha_in = c7.date_input("Fecha Ingreso:", value=date.today())
 
-                if st.form_submit_button("💾 Activar Colaborador en Google Sheets", use_container_width=True, type="primary"):
+                if st.form_submit_button("💾 Activar Colaborador", use_container_width=True, type="primary"):
                     if cedula_in.strip() and nombre_in.strip():
                         ced_limpia = _limpiar_texto_id(cedula_in.replace(".", ""))
                         df_actual = st.session_state.personal
@@ -1201,15 +1286,20 @@ def render_tab_personal():
                                 "Fecha Ingreso": fecha_in.strftime("%Y-%m-%d"),
                                 "Fecha Corte": "",
                             }
-                            with st.spinner("Guardando colaborador en Google Sheets..."):
-                                res = guardar_fila_nube(
-                                    "Personal",
-                                    nueva_fila,
-                                    usuario=st.session_state.auth["nombre"],
-                                )
+                            aviso = st.empty()
+                            aviso.markdown(
+                                '<div class="login-loading-box">⏳ Guardando colaborador, por favor espere...</div>',
+                                unsafe_allow_html=True,
+                            )
+                            res = guardar_fila_nube(
+                                "Personal",
+                                nueva_fila,
+                                usuario=st.session_state.auth["nombre"],
+                            )
+                            aviso.empty()
                             if res.get("ok"):
                                 sincronizar_todo_desde_nube(mostrar_toast=False)
-                                st.success(f"✅ {nombre_in} activado en Google Sheets con PIN `{pin_final}`.")
+                                st.success(f"✅ {nombre_in} activado con PIN `{pin_final}`.")
                                 st.rerun()
                             else:
                                 st.error(f"Error al guardar colaborador: {res.get('error')}")
@@ -1232,12 +1322,17 @@ def render_tab_personal():
                         df_upd.loc[idx, "Estado"] = "Liquidado / Retirado"
                         df_upd.loc[idx, "Fecha Corte"] = fecha_corte_ret.strftime("%Y-%m-%d")
 
-                        with st.spinner("Actualizando retiro en Google Sheets..."):
-                            res = reemplazar_hoja_nube(
-                                "Personal",
-                                df_upd,
-                                usuario=st.session_state.auth["nombre"],
-                            )
+                        aviso = st.empty()
+                        aviso.markdown(
+                            '<div class="login-loading-box">⏳ Actualizando retiro, por favor espere...</div>',
+                            unsafe_allow_html=True,
+                        )
+                        res = reemplazar_hoja_nube(
+                            "Personal",
+                            df_upd,
+                            usuario=st.session_state.auth["nombre"],
+                        )
+                        aviso.empty()
                         if res.get("ok"):
                             st.session_state.personal = df_upd
                             st.warning(f"🔒 {persona_ret} retirado con corte al {fecha_corte_ret}.")
@@ -1245,7 +1340,7 @@ def render_tab_personal():
                         else:
                             st.error(f"Error al actualizar retiro: {res.get('error')}")
 
-    st.markdown("**Base Maestra de Mensajeros (Sincronizada con Google Sheets):**")
+    st.markdown("**Base Maestra de Mensajeros:**")
     st.dataframe(st.session_state.personal, use_container_width=True, hide_index=True)
 
     st.divider()
@@ -1280,17 +1375,22 @@ def render_tab_personal():
         key="editor_usuarios_admin",
     )
 
-    if st.button("💾 Guardar Usuarios Administrativos en Google Sheets", type="primary"):
+    if st.button("💾 Guardar Usuarios Administrativos", type="primary"):
         df_adm_clean = normalizar_df_usuarios_admin(edit_admins)
-        with st.spinner("Guardando usuarios administrativos..."):
-            res = reemplazar_hoja_nube(
-                "Usuarios_Admin",
-                df_adm_clean,
-                usuario=st.session_state.auth["nombre"],
-            )
+        aviso = st.empty()
+        aviso.markdown(
+            '<div class="login-loading-box">⏳ Guardando usuarios administrativos, por favor espere...</div>',
+            unsafe_allow_html=True,
+        )
+        res = reemplazar_hoja_nube(
+            "Usuarios_Admin",
+            df_adm_clean,
+            usuario=st.session_state.auth["nombre"],
+        )
+        aviso.empty()
         if res.get("ok"):
             st.session_state.usuarios_admin = df_adm_clean
-            st.success("✅ Usuarios administrativos actualizados en Google Sheets.")
+            st.success("✅ Usuarios administrativos actualizados.")
         else:
             st.error(f"Error al guardar usuarios administrativos: {res.get('error')}")
 
@@ -1326,17 +1426,22 @@ def render_tab_tarifas():
         key="editor_tarifas_admin",
     )
 
-    if st.button("💾 Guardar Tarifas en Google Sheets", type="primary"):
+    if st.button("💾 Guardar Tarifas", type="primary"):
         tarifas_limpias = normalizar_df_tarifas(tarifas_editadas)
-        with st.spinner("Guardando matriz de tarifas en Google Sheets..."):
-            res = reemplazar_hoja_nube(
-                "Tarifas",
-                tarifas_limpias,
-                usuario=st.session_state.auth["nombre"],
-            )
+        aviso = st.empty()
+        aviso.markdown(
+            '<div class="login-loading-box">⏳ Guardando matriz de tarifas, por favor espere...</div>',
+            unsafe_allow_html=True,
+        )
+        res = reemplazar_hoja_nube(
+            "Tarifas",
+            tarifas_limpias,
+            usuario=st.session_state.auth["nombre"],
+        )
+        aviso.empty()
         if res.get("ok"):
             st.session_state.tarifas = tarifas_limpias
-            st.success("✅ Tarifas actualizadas en Google Sheets.")
+            st.success("✅ Tarifas actualizadas correctamente.")
         else:
             st.error(f"Error al guardar tarifas: {res.get('error')}")
 
@@ -1371,7 +1476,7 @@ def render_tab_digitacion_rapida():
         obs_adm = c_obs.text_input("Observación / Planilla:", placeholder="Ej. Cargado desde planilla física #104")
         est_adm = c_est.selectbox("Estado inicial:", ["Aprobado", "Pendiente Aprobación"])
 
-        if st.form_submit_button("💾 Guardar Turno en Google Sheets", type="primary", use_container_width=True):
+        if st.form_submit_button("💾 Guardar Turno", type="primary", use_container_width=True):
             persona = opciones_pers[sel_label]
             f_str = f_turno.strftime("%Y-%m-%d")
             if existe_turno_duplicado(persona["Cédula"], f_str):
@@ -1401,15 +1506,20 @@ def render_tab_digitacion_rapida():
                     "Observación / Soporte": obs_adm.strip() if obs_adm.strip() else "Cargado por Administración",
                     "Registrado_En": datetime.now().isoformat(),
                 }
-                with st.spinner("Guardando turno en Google Sheets..."):
-                    res = guardar_fila_nube(
-                        "Registros_Diarios",
-                        fila,
-                        usuario=st.session_state.auth["nombre"],
-                    )
+                aviso = st.empty()
+                aviso.markdown(
+                    '<div class="login-loading-box">⏳ Guardando turno, por favor espere...</div>',
+                    unsafe_allow_html=True,
+                )
+                res = guardar_fila_nube(
+                    "Registros_Diarios",
+                    fila,
+                    usuario=st.session_state.auth["nombre"],
+                )
+                aviso.empty()
                 if res.get("ok"):
                     sincronizar_todo_desde_nube(mostrar_toast=False)
-                    st.success(f"✅ Turno de {persona['Nombre Completo']} ({f_str}) guardado en Google Sheets.")
+                    st.success(f"✅ Turno de {persona['Nombre Completo']} ({f_str}) guardado correctamente.")
                 else:
                     st.error(f"Error al guardar: {res.get('error')}")
 
@@ -1439,14 +1549,14 @@ else:
             st.rerun()
 
         if st.session_state.get("nube_conectada"):
-            st.caption(f"🟢 Conectado a Google Sheets ({st.session_state.get('ultima_sincro', '')})")
+            st.caption(f"🟢 Base sincronizada ({st.session_state.get('ultima_sincro', '')})")
         else:
-            st.caption("🔴 Sin conexión con Google Sheets")
+            st.caption("🔴 Sin conexión con la base de datos")
 
         st.divider()
         st.info(
             "⏱️ **Cálculo automático:** El trabajador marca sus 4 horas; el sistema liquida extras, "
-            "festivos y día de la semana en Google Sheets."
+            "festivos y día de la semana en tiempo real."
         )
         st.caption("Desarrollado por **Gestión Logik**")
 
@@ -1459,7 +1569,7 @@ else:
                 <span class="badge-pill">⏱️ 4 Marcaciones Horarias</span>
                 <span class="badge-pill">📅 Festivos Automáticos CO</span>
                 <span class="badge-pill">📊 Estadística por Día</span>
-                <span class="badge-pill">☁️ Google Sheets en Vivo</span>
+                <span class="badge-pill">☁️ Sincronización en Vivo</span>
             </div>
         </div>
         """,
