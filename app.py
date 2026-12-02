@@ -1,5 +1,7 @@
+import base64
 import io
 from datetime import date, datetime, time, timedelta
+from pathlib import Path
 import pandas as pd
 import requests
 import streamlit as st
@@ -7,11 +9,40 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 # ==============================================================================
-# 1. CONFIGURACIÓN GLOBAL, CONEXIÓN GOOGLE SHEETS Y REGLAS DE NEGOCIO
+# 1. CONFIGURACIÓN GLOBAL, RUTAS DE BRANDING Y REGLAS DE NEGOCIO
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.3_actualizacion_visual_inmediata"
+SCHEMA_VERSION = "v3.4_branding_logos_sergem_canaveral"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
+
+BASE_DIR = Path(__file__).resolve().parent
+
+
+def _resolver_archivo_branding(nombre_archivo: str) -> Path | None:
+    """Busca el archivo primero en la raíz del repositorio y luego en assets/."""
+    candidatos = [
+        BASE_DIR / nombre_archivo,
+        BASE_DIR / "assets" / nombre_archivo,
+    ]
+    for ruta in candidatos:
+        if ruta.exists() and ruta.is_file():
+            return ruta
+    return None
+
+
+def _imagen_a_data_uri(ruta: Path | None) -> str:
+    """Convierte una imagen local a Data URI Base64 para incrustarla en el banner HTML."""
+    if ruta is None or not ruta.exists():
+        return ""
+    ext = ruta.suffix.lower().lstrip(".")
+    mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext}"
+    datos_b64 = base64.b64encode(ruta.read_bytes()).decode("utf-8")
+    return f"data:{mime};base64,{datos_b64}"
+
+
+RUTA_ICO = _resolver_archivo_branding("sergem.ico")
+RUTA_LOGO_SERGEM = _resolver_archivo_branding("sergemLogo.png")
+RUTA_LOGO_CANAVERAL = _resolver_archivo_branding("cañaveralLogo.jpg")
 
 # Festivos oficiales en Colombia (2026)
 FESTIVOS_COLOMBIA = {
@@ -64,11 +95,11 @@ RESPALDO_USUARIOS_ADMIN = []
 DIAS_SEMANA_ES = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
 
 # ==============================================================================
-# 2. CONFIGURACIÓN DE PÁGINA Y ESTILOS CORPORATIVOS (OCULTA UI DE STREAMLIT)
+# 2. CONFIGURACIÓN DE PÁGINA (ÍCONO EN PESTAÑA) Y ESTILOS CORPORATIVOS
 # ==============================================================================
 st.set_page_config(
     page_title="SERGEM | Control Operativo y Prefacturación Cañaveral",
-    page_icon="🚚",
+    page_icon=str(RUTA_ICO) if RUTA_ICO else "🚚",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -104,14 +135,14 @@ st.markdown(
     }
 
     /* =========================================================================
-       ESTILOS CORPORATIVOS SERGEM
+       ESTILOS CORPORATIVOS SERGEM & CAÑAVERAL
        ========================================================================= */
     .stApp {
         background-color: #F4F7FA !important;
         color: #1A202C !important;
     }
     .block-container {
-        padding-top: 1.5rem !important;
+        padding-top: 1.25rem !important;
     }
     section[data-testid="stSidebar"] {
         background-color: #FFFFFF !important;
@@ -123,22 +154,79 @@ st.markdown(
     h1, h2, h3, h4, p, label, .stMarkdown, .stCaption {
         color: #1A202C !important;
     }
-    .main-banner {
-        background: linear-gradient(135deg, #0F2942 0%, #1E4E79 100%);
-        padding: 1.35rem 1.75rem;
-        border-radius: 12px;
-        margin-bottom: 1.2rem;
-        box-shadow: 0 4px 12px rgba(15, 41, 66, 0.15);
+
+    /* Encabezado Corporativo Dual (Logos SERGEM + Cañaveral) */
+    .corp-header-wrapper {
+        background-color: #FFFFFF;
+        border: 1px solid #DCE4EC;
+        border-radius: 14px;
+        overflow: hidden;
+        margin-bottom: 1.25rem;
+        box-shadow: 0 4px 14px rgba(15, 41, 66, 0.10);
     }
-    .main-banner h1 {
+    .corp-logos-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1.25rem;
+        padding: 0.95rem 1.75rem;
+        background-color: #FFFFFF;
+        border-bottom: 3px solid #D32F2F;
+        flex-wrap: wrap;
+    }
+    .corp-logo-box {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 150px;
+    }
+    .corp-logo-box img.logo-sergem {
+        max-height: 62px;
+        width: auto;
+        object-fit: contain;
+    }
+    .corp-logo-box img.logo-canaveral {
+        max-height: 70px;
+        width: auto;
+        object-fit: contain;
+    }
+    .corp-center-title {
+        flex: 1;
+        text-align: center;
+        min-width: 260px;
+    }
+    .corp-center-title .alianza-tag {
+        display: inline-block;
+        background-color: #F1F5F9;
+        color: #0F2942 !important;
+        font-size: 0.74rem;
+        font-weight: 700;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        padding: 3px 12px;
+        border-radius: 999px;
+        border: 1px solid #CBD5E1;
+        margin-bottom: 4px;
+    }
+    .corp-center-title h2 {
         margin: 0 !important;
-        font-size: 1.45rem !important;
-        font-weight: 700 !important;
-        color: #FFFFFF !important;
+        font-size: 1.28rem !important;
+        font-weight: 800 !important;
+        color: #0F2942 !important;
+        line-height: 1.25 !important;
     }
-    .main-banner p {
-        margin: 0.35rem 0 0 0 !important;
-        font-size: 0.9rem !important;
+    .corp-sub-banner {
+        background: linear-gradient(135deg, #0F2942 0%, #1E4E79 100%);
+        padding: 0.85rem 1.75rem;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 0.65rem;
+    }
+    .corp-sub-banner p {
+        margin: 0 !important;
+        font-size: 0.88rem !important;
         color: #E2E8F0 !important;
     }
     .badge-pill {
@@ -148,11 +236,11 @@ st.markdown(
         color: #FFFFFF !important;
         padding: 3px 10px;
         border-radius: 20px;
-        font-size: 0.78rem;
+        font-size: 0.76rem;
         font-weight: 600;
-        margin-right: 6px;
-        margin-top: 8px;
+        margin-left: 6px;
     }
+
     .role-strip {
         background-color: #EBF8FF;
         border-left: 4px solid #2B6CB0;
@@ -243,6 +331,54 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+
+def render_encabezado_corporativo(mostrar_badges: bool = True):
+    """Renderiza el encabezado superior con los logos de SERGEM y Supermercados Cañaveral."""
+    uri_sergem = _imagen_a_data_uri(RUTA_LOGO_SERGEM)
+    uri_canaveral = _imagen_a_data_uri(RUTA_LOGO_CANAVERAL)
+
+    html_logo_izq = (
+        f'<img src="{uri_sergem}" alt="SERGEM Mensajería S.A.S." class="logo-sergem">'
+        if uri_sergem
+        else '<span style="font-weight:800;color:#D32F2F;font-size:1.2rem;">SERGEM S.A.S.</span>'
+    )
+    html_logo_der = (
+        f'<img src="{uri_canaveral}" alt="Supermercados Cañaveral" class="logo-canaveral">'
+        if uri_canaveral
+        else '<span style="font-weight:800;color:#15803D;font-size:1.2rem;">CAÑAVERAL</span>'
+    )
+
+    badges_html = ""
+    if mostrar_badges:
+        badges_html = (
+            '<div>'
+            '<span class="badge-pill">⏱️ 4 Marcaciones Horarias</span>'
+            '<span class="badge-pill">📅 Festivos Automáticos CO</span>'
+            '<span class="badge-pill">📊 Estadística por Día</span>'
+            '<span class="badge-pill">☁️ Sincronización en Vivo</span>'
+            '</div>'
+        )
+
+    st.markdown(
+        f"""
+        <div class="corp-header-wrapper">
+            <div class="corp-logos-bar">
+                <div class="corp-logo-box">{html_logo_izq}</div>
+                <div class="corp-center-title">
+                    <div class="alianza-tag">Operación Logística &bull; SERGEM &amp; Cañaveral</div>
+                    <h2>Sistema de Control Horario, Rotación y Prefacturación</h2>
+                </div>
+                <div class="corp-logo-box">{html_logo_der}</div>
+            </div>
+            <div class="corp-sub-banner">
+                <p>Marcación diaria en campo, validación por punto, calendario automático de festivos y conciliación quincenal.</p>
+                {badges_html}
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 # ==============================================================================
@@ -734,15 +870,7 @@ def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFram
 # 6. PANTALLA DE INICIO DE SESIÓN (4 PERFILES + INDICADOR VISUAL DE CARGA)
 # ==============================================================================
 def render_login():
-    st.markdown(
-        """
-        <div class="main-banner">
-            <h1>🚚 SERGEM S.A.S. — Portal de Control Horario y Prefacturación Cañaveral</h1>
-            <p>Plataforma operativa en línea: Marcación diaria de trabajadores, validación de punto y auditoría quincenal.</p>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+    render_encabezado_corporativo(mostrar_badges=False)
 
     if not st.session_state.get("nube_conectada", False):
         st.error(
@@ -1582,6 +1710,8 @@ if not st.session_state.auth["autenticado"]:
     render_login()
 else:
     with st.sidebar:
+        if RUTA_LOGO_SERGEM:
+            st.image(str(RUTA_LOGO_SERGEM), use_container_width=True)
         st.markdown("### 🏢 SERGEM — Cañaveral")
         st.success(f"👤 **{st.session_state.auth['nombre']}**")
 
@@ -1611,21 +1741,7 @@ else:
         )
         st.caption("Desarrollado por **Gestión Logik**")
 
-    st.markdown(
-        """
-        <div class="main-banner">
-            <h1>🚚 Sistema de Control Horario, Rotación y Prefacturación — SERGEM & Cañaveral</h1>
-            <p>Marcación diaria en campo, validación por punto, calendario automático de festivos y conciliación quincenal.</p>
-            <div>
-                <span class="badge-pill">⏱️ 4 Marcaciones Horarias</span>
-                <span class="badge-pill">📅 Festivos Automáticos CO</span>
-                <span class="badge-pill">📊 Estadística por Día</span>
-                <span class="badge-pill">☁️ Sincronización en Vivo</span>
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+    render_encabezado_corporativo(mostrar_badges=True)
 
     rol_actual = st.session_state.auth["rol"]
 
