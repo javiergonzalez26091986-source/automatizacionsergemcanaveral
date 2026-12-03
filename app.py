@@ -13,7 +13,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.7_sidebar_movil_y_accesos_directos"
+SCHEMA_VERSION = "v3.8_reglas_7h_compensacion_y_nocturnas"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -81,7 +81,8 @@ COLS_REGISTROS = [
     "ID_Reg", "Fecha", "Día", "Día Semana", "Tipo Día", "Sede",
     "Cédula", "Mensajero", "Vehículo", "Ingreso", "Salida Almuerzo",
     "Regreso Almuerzo", "Salida Turno", "Horas Netas", "Horas Extras",
-    "Horas Dom/Fest", "Validación", "Observación / Soporte", "Registrado_En",
+    "Horas Dom/Fest", "Horas Nocturnas (7pm-6am)", "Validación",
+    "Observación / Soporte", "Registrado_En",
 ]
 COLS_PREFACTURA = [
     "Quincena", "Sede", "Cédula", "Mensajero", "Vehículo",
@@ -105,9 +106,6 @@ DATOS_RESPALDO_TARIFAS = [
     {"Sede": "Tuluá", "Vehículo": "Camioneta", "Tarifa Día ($)": 282000, "Valor Hora Extra ($)": 21400, "Tarifa Fija Dom/Fest ($)": 330000, "Valor Hora Recargo Dom/Fest ($)": 26800},
     {"Sede": "Buga", "Vehículo": "Moto", "Tarifa Día ($)": 149000, "Valor Hora Extra ($)": 12500, "Tarifa Fija Dom/Fest ($)": 178000, "Valor Hora Recargo Dom/Fest ($)": 15600},
 ]
-
-# Vacío en código público: las credenciales reales viven en la pestaña Usuarios_Admin de Google Sheets
-RESPALDO_USUARIOS_ADMIN = []
 
 DIAS_SEMANA_ES = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
 
@@ -140,7 +138,6 @@ st.markdown(
         visibility: hidden !important;
     }
 
-    /* Mantener el header transparente pero accesible para el botón de expandir sidebar */
     header[data-testid="stHeader"] {
         background: transparent !important;
         background-color: transparent !important;
@@ -151,7 +148,6 @@ st.markdown(
         pointer-events: auto !important;
     }
 
-    /* Asegurar visibilidad y clicabilidad del control para reabrir el sidebar en PC y móvil */
     [data-testid="stSidebarCollapsedControl"],
     [data-testid="stSidebarCollapsedControl"] button,
     [data-testid="stExpandSidebarButton"],
@@ -198,7 +194,6 @@ st.markdown(
         color: #1A202C !important;
     }
 
-    /* Encabezado Corporativo Dual (Logos SERGEM + Cañaveral) */
     .corp-header-wrapper {
         background-color: #FFFFFF;
         border: 1px solid #DCE4EC;
@@ -397,10 +392,10 @@ def render_encabezado_corporativo(mostrar_badges: bool = True):
     if mostrar_badges:
         badges_html = (
             '<div>'
-            '<span class="badge-pill">⏱️ 4 Marcaciones Horarias</span>'
-            '<span class="badge-pill">📅 Festivos Automáticos CO</span>'
-            '<span class="badge-pill">📊 Estadística por Día</span>'
-            '<span class="badge-pill">☁️ Sincronización en Vivo</span>'
+            '<span class="badge-pill">⏱️ Jornada 7h Productivas</span>'
+            '<span class="badge-pill">⚖️ Compensación Quincenal</span>'
+            '<span class="badge-pill">🌙 Control Nocturno 7pm</span>'
+            '<span class="badge-pill">📅 Festivos CO</span>'
             '</div>'
         )
 
@@ -415,7 +410,7 @@ def render_encabezado_corporativo(mostrar_badges: bool = True):
         f'<div class="corp-logo-box">{html_logo_der}</div>'
         '</div>'
         '<div class="corp-sub-banner">'
-        '<p>Marcación diaria en campo, validación por punto, calendario automático de festivos y conciliación quincenal.</p>'
+        '<p>Marcación diaria con almuerzo real, compensación de tiempo ordinario, festivos sin descuento y control nocturno interno.</p>'
         f'{badges_html}'
         '</div>'
         '</div>'
@@ -492,14 +487,14 @@ def normalizar_df_registros(df: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame(columns=COLS_REGISTROS)
     for col in COLS_REGISTROS:
         if col not in df.columns:
-            df[col] = ""
+            df[col] = 0.0 if col == "Horas Nocturnas (7pm-6am)" else ""
     df = df[COLS_REGISTROS].copy()
     df["Fecha"] = df["Fecha"].apply(_normalizar_fecha_str)
     df["Cédula"] = df["Cédula"].apply(_limpiar_texto_id)
     for col_h in ["Ingreso", "Salida Almuerzo", "Regreso Almuerzo", "Salida Turno"]:
         df[col_h] = df[col_h].apply(_normalizar_hora_str)
     df["Día"] = pd.to_numeric(df["Día"], errors="coerce").fillna(1).astype(int)
-    for col_f in ["Horas Netas", "Horas Extras", "Horas Dom/Fest"]:
+    for col_f in ["Horas Netas", "Horas Extras", "Horas Dom/Fest", "Horas Nocturnas (7pm-6am)"]:
         df[col_f] = pd.to_numeric(df[col_f], errors="coerce").fillna(0.0).round(2)
     return df
 
@@ -644,16 +639,58 @@ def mostrar_aviso_pendiente():
 
 
 # ==============================================================================
-# 4. MOTOR DE CÁLCULO HORARIO, CALENDARIO COLOMBIANO Y CONSOLIDACIÓN
+# 4. MOTOR DE CÁLCULO HORARIO (7.0 H BASE, COMPENSACIÓN ORDINARIA Y NOCTURNAS)
 # ==============================================================================
+def _solapamiento_minutos(ini1: datetime, fin1: datetime, ini2: datetime, fin2: datetime) -> float:
+    inicio_max = max(ini1, ini2)
+    fin_min = min(fin1, fin2)
+    if fin_min <= inicio_max:
+        return 0.0
+    return (fin_min - inicio_max).total_seconds() / 60.0
+
+
+def _calcular_horas_nocturnas(
+    fecha_op: date,
+    dt_ing: datetime,
+    dt_sal_alm: datetime,
+    dt_reg_alm: datetime,
+    dt_sal: datetime,
+) -> float:
+    """
+    Calcula las horas trabajadas (descontando almuerzo) dentro de la franja nocturna
+    vigente en Colombia (Ley 2466 de 2025: 19:00 a 06:00).
+    """
+    tramos_trabajo = [(dt_ing, dt_sal_alm), (dt_reg_alm, dt_sal)]
+    ventanas_nocturnas = [
+        (datetime.combine(fecha_op - timedelta(days=1), time(19, 0)), datetime.combine(fecha_op, time(6, 0))),
+        (datetime.combine(fecha_op, time(19, 0)), datetime.combine(fecha_op + timedelta(days=1), time(6, 0))),
+    ]
+    min_nocturnos = 0.0
+    for t_ini, t_fin in tramos_trabajo:
+        if t_fin > t_ini:
+            for n_ini, n_fin in ventanas_nocturnas:
+                min_nocturnos += _solapamiento_minutos(t_ini, t_fin, n_ini, n_fin)
+    return round(min_nocturnos / 60.0, 2)
+
+
 def calcular_jornada_automatica(
     fecha_op: date,
     h_ingreso: time,
     h_sal_almuerzo: time,
     h_reg_almuerzo: time,
     h_salida: time,
-    jornada_base: float = 8.0,
+    jornada_base: float = 7.0,
 ) -> dict:
+    """
+    Reglas operativas SERGEM - Cañaveral:
+    - Jornada base productiva: 7.0 horas (descontando el tiempo real de almuerzo).
+    - Días Ordinarios: > 7h suma extra (+); < 7h deja saldo negativo (-) para restar
+      al final del total de horas extras quincenales.
+    - Domingos / Festivos: aunque trabajen 4, 5 o 6 horas, NO se descuenta tiempo faltante;
+      se registran las horas trabajadas para recargo dominical/festivo y horas extras = 0
+      (salvo que excedan las 7h).
+    - Horas Nocturnas (19:00 a 06:00): control interno para nómina SERGEM.
+    """
     dt_ing = datetime.combine(fecha_op, h_ingreso)
     dt_sal_alm = datetime.combine(fecha_op, h_sal_almuerzo)
     dt_reg_alm = datetime.combine(fecha_op, h_reg_almuerzo)
@@ -663,24 +700,38 @@ def calcular_jornada_automatica(
         dt_sal += timedelta(days=1)
     if dt_reg_alm < dt_sal_alm:
         dt_reg_alm += timedelta(days=1)
+    if dt_sal_alm < dt_ing:
+        dt_sal_alm += timedelta(days=1)
+        dt_reg_alm += timedelta(days=1)
 
     min_almuerzo = max(0.0, (dt_reg_alm - dt_sal_alm).total_seconds() / 60.0)
     min_brutos = max(0.0, (dt_sal - dt_ing).total_seconds() / 60.0)
     horas_netas = round(max(0.0, (min_brutos - min_almuerzo) / 60.0), 2)
-    horas_extras = round(max(0.0, horas_netas - jornada_base), 2)
 
     dia_semana = DIAS_SEMANA_ES[fecha_op.weekday()]
     es_dom_fest = (fecha_op.weekday() == 6) or (fecha_op.strftime("%Y-%m-%d") in FESTIVOS_COLOMBIA)
     tipo_dia = "Domingo / Festivo" if es_dom_fest else "Ordinario"
-    horas_recargo_df = horas_netas if es_dom_fest else 0.0
+
+    if es_dom_fest:
+        # En domingos y festivos nunca se resta tiempo faltante
+        horas_extras = round(max(0.0, horas_netas - jornada_base), 2)
+        horas_recargo_df = horas_netas
+    else:
+        # En días ordinarios puede ser positivo (extra) o negativo (faltante para compensar)
+        horas_extras = round(horas_netas - jornada_base, 2)
+        horas_recargo_df = 0.0
+
+    horas_nocturnas = _calcular_horas_nocturnas(fecha_op, dt_ing, dt_sal_alm, dt_reg_alm, dt_sal)
 
     return {
         "dia_semana": dia_semana,
         "tipo_dia": tipo_dia,
         "es_dom_fest": es_dom_fest,
+        "min_almuerzo": int(round(min_almuerzo)),
         "horas_netas": horas_netas,
         "horas_extras": horas_extras,
         "horas_recargo_df": horas_recargo_df,
+        "horas_nocturnas": horas_nocturnas,
     }
 
 
@@ -714,8 +765,9 @@ def init_state():
             "sede_asignada": "Todas",
         }
 
+    # Jornada base productiva oficial: 7.0 horas diarias (42 horas semanales en 6 días)
     if "jornada_base" not in st.session_state:
-        st.session_state.jornada_base = 8.0
+        st.session_state.jornada_base = 7.0
 
     if not st.session_state.get("nube_cargada"):
         sincronizar_todo_desde_nube(mostrar_toast=False)
@@ -774,7 +826,11 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
         dias_unicos = sorted(grupo["Día"].unique().tolist())
         dias_str = ",".join(str(d) for d in dias_unicos)
         cant_dias = len(dias_unicos)
-        he_total = round(grupo["Horas Extras"].sum(), 2)
+
+        # Suma neta de horas extras: compensa automáticamente los días ordinarios con saldo negativo (<7h)
+        balance_he = round(grupo["Horas Extras"].sum(), 2)
+        he_total = max(0.0, balance_he)
+
         dias_df = len(grupo[grupo["Tipo Día"] == "Domingo / Festivo"])
         dias_ord = cant_dias - dias_df
         horas_df = round(grupo["Horas Dom/Fest"].sum(), 2)
@@ -796,8 +852,12 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
         )
 
         obs_fabian = ""
-        resp_sergem = "Liquidado automáticamente desde marcaciones aprobadas."
+        if balance_he < 0:
+            resp_sergem = f"Liquidado (faltante ordinario de {abs(balance_he):.2f}h compensado contra extras)."
+        else:
+            resp_sergem = "Liquidado automáticamente desde marcaciones aprobadas (base 7h)."
         est_aud = "Pendiente"
+
         if not df_prev_pref.empty:
             prev_match = df_prev_pref[
                 (df_prev_pref["Quincena"] == quincena) & (df_prev_pref["Cédula"] == cedula)
@@ -850,7 +910,7 @@ def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFram
         ws.row_dimensions[1].height = 28
 
         ws.merge_cells("A2:O2")
-        ws["A2"] = f"Generado el {ahora_colombia().strftime('%d/%m/%Y %I:%M %p')} (Hora Colombia)  |  Liquidación automática por marcación horaria y calendario de festivos"
+        ws["A2"] = f"Generado el {ahora_colombia().strftime('%d/%m/%Y %I:%M %p')} (Hora Colombia)  |  Jornada base 7h productivas, compensación ordinaria y festivos CO"
         ws["A2"].font = Font(name="Calibri", size=10, italic=True, color="1E4E79")
         ws.row_dimensions[2].height = 20
 
@@ -1044,6 +1104,12 @@ def render_login():
 # ==============================================================================
 @st.dialog("Confirmar Envío de Turno")
 def dialogo_confirmar_turno(registro_pendiente: dict):
+    he_val = registro_pendiente["Horas Extras"]
+    etiqueta_he = (
+        f"+{he_val:.2f} h (Extra)"
+        if he_val > 0
+        else (f"{he_val:.2f} h (Faltante a compensar)" if he_val < 0 else "0.00 h")
+    )
     st.markdown(
         f"""
         Verifica los datos antes de guardar en el sistema oficial:
@@ -1051,7 +1117,8 @@ def dialogo_confirmar_turno(registro_pendiente: dict):
         - **Fecha:** {registro_pendiente['Fecha']} ({registro_pendiente['Día Semana']} — {registro_pendiente['Tipo Día']})
         - **Ingreso / Salida Almuerzo:** `{registro_pendiente['Ingreso']}` a `{registro_pendiente['Salida Almuerzo']}`
         - **Regreso Almuerzo / Salida Turno:** `{registro_pendiente['Regreso Almuerzo']}` a `{registro_pendiente['Salida Turno']}`
-        - **Horas Netas:** **{registro_pendiente['Horas Netas']:.2f} h** | **Horas Extras:** **{registro_pendiente['Horas Extras']:.2f} h**
+        - **Horas Netas Productivas:** **{registro_pendiente['Horas Netas']:.2f} h** | **Balance Extra/Faltante:** **{etiqueta_he}**
+        - **Horas Nocturnas (7pm–6am):** **{registro_pendiente['Horas Nocturnas (7pm-6am)']:.2f} h**
         - **Observación:** {registro_pendiente['Observación / Soporte']}
         """
     )
@@ -1126,8 +1193,8 @@ def render_vista_trabajador():
     with col_form:
         st.subheader("⏱️ Registrar Horario del Día")
         st.caption(
-            "Digita las 4 horas de tu jornada. El sistema descuenta el almuerzo y liquida "
-            "automáticamente extras y recargos dominicales o festivos."
+            f"Digita las 4 horas reales de tu jornada. El sistema descuenta tu tiempo exacto de almuerzo "
+            f"y calcula sobre la base de **{st.session_state.jornada_base:.1f} h productivas**."
         )
 
         fecha_hoy_co = hoy_colombia()
@@ -1140,15 +1207,25 @@ def render_vista_trabajador():
         h_sal_alm = c2.time_input("2. Salida a Almuerzo:", value=time(12, 0))
         c3, c4 = st.columns(2)
         h_reg_alm = c3.time_input("3. Regreso de Almuerzo:", value=time(13, 0))
-        h_sal = c4.time_input("4. Salida de Turno:", value=time(17, 30))
+        h_sal = c4.time_input("4. Salida de Turno:", value=time(16, 30))
 
         calc = calcular_jornada_automatica(
             fecha_op, h_ing, h_sal_alm, h_reg_alm, h_sal, st.session_state.jornada_base
         )
+
+        if calc["es_dom_fest"]:
+            detalle_extra = f"🌟 Recargo Dom/Fest: **{calc['horas_recargo_df']:.2f} h** (sin descuento de tiempo)"
+        elif calc["horas_extras"] > 0:
+            detalle_extra = f"⚡ Horas extras: **+{calc['horas_extras']:.2f} h**"
+        elif calc["horas_extras"] < 0:
+            detalle_extra = f"⚖️ Faltante para 7h: **{calc['horas_extras']:.2f} h** (se compensa con extras)"
+        else:
+            detalle_extra = "✅ Jornada completa (0.00 h extras)"
+
         st.info(
-            f"📅 **{calc['dia_semana']} ({calc['tipo_dia']})**  \n"
-            f"⏱️ Horas netas laboradas: **{calc['horas_netas']:.2f} h** | "
-            f"⚡ Horas extras calculadas: **{calc['horas_extras']:.2f} h**"
+            f"📅 **{calc['dia_semana']} ({calc['tipo_dia']})** — Almuerzo descontado: **{calc['min_almuerzo']} min**  \n"
+            f"⏱️ Horas netas productivas: **{calc['horas_netas']:.2f} h** | {detalle_extra}  \n"
+            f"🌙 Franja nocturna (7:00 p.m. – 6:00 a.m.): **{calc['horas_nocturnas']:.2f} h**"
         )
 
         obs_txt = st.text_input(
@@ -1185,6 +1262,7 @@ def render_vista_trabajador():
                         "Horas Netas": calc["horas_netas"],
                         "Horas Extras": calc["horas_extras"],
                         "Horas Dom/Fest": calc["horas_recargo_df"],
+                        "Horas Nocturnas (7pm-6am)": calc["horas_nocturnas"],
                         "Validación": "Pendiente Aprobación",
                         "Observación / Soporte": obs_txt.strip() if obs_txt.strip() else "Sin novedad",
                         "Registrado_En": ahora_colombia().strftime("%Y-%m-%d %H:%M:%S"),
@@ -1201,7 +1279,7 @@ def render_vista_trabajador():
                 [
                     "Fecha", "Día Semana", "Tipo Día", "Ingreso", "Salida Almuerzo",
                     "Regreso Almuerzo", "Salida Turno", "Horas Netas", "Horas Extras",
-                    "Validación", "Observación / Soporte",
+                    "Horas Nocturnas (7pm-6am)", "Validación", "Observación / Soporte",
                 ]
             ].sort_values(by="Fecha", ascending=False)
             st.dataframe(mis_regs, use_container_width=True, hide_index=True)
@@ -1234,10 +1312,11 @@ def render_vista_encargado_punto():
     pendientes = df_reg[df_reg["Validación"] == "Pendiente Aprobación"]
     aprobados = df_reg[df_reg["Validación"] == "Aprobado"]
 
-    m1, m2, m3 = st.columns(3)
+    m1, m2, m3, m4 = st.columns(4)
     m1.metric("⏳ Pendientes por Aprobar", f"{len(pendientes)} registros")
     m2.metric("✅ Registros Aprobados", f"{len(aprobados)} registros")
-    m3.metric("⚡ Horas Extras en Revisión", f"{pendientes['Horas Extras'].sum() if not pendientes.empty else 0.0:.2f} h")
+    m3.metric("⚡ Balance Extras en Revisión", f"{pendientes['Horas Extras'].sum() if not pendientes.empty else 0.0:.2f} h")
+    m4.metric("🌙 Horas Nocturnas (Aprob.)", f"{aprobados['Horas Nocturnas (7pm-6am)'].sum() if not aprobados.empty else 0.0:.2f} h")
 
     st.subheader("✅ Bandeja de Validación Diaria")
     st.caption("Cambia el estado en la columna **Validación** a *Aprobado* o *Rechazado* y guarda los cambios.")
@@ -1256,11 +1335,13 @@ def render_vista_encargado_punto():
             "Horas Netas": st.column_config.NumberColumn(format="%.2f"),
             "Horas Extras": st.column_config.NumberColumn(format="%.2f"),
             "Horas Dom/Fest": st.column_config.NumberColumn(format="%.2f"),
+            "Horas Nocturnas (7pm-6am)": st.column_config.NumberColumn(format="%.2f"),
         },
         disabled=[
             "ID_Reg", "Fecha", "Día", "Día Semana", "Tipo Día", "Sede", "Cédula",
             "Mensajero", "Vehículo", "Ingreso", "Salida Almuerzo", "Regreso Almuerzo",
-            "Salida Turno", "Horas Netas", "Horas Extras", "Horas Dom/Fest", "Registrado_En",
+            "Salida Turno", "Horas Netas", "Horas Extras", "Horas Dom/Fest",
+            "Horas Nocturnas (7pm-6am)", "Registrado_En",
         ],
         key=f"editor_validacion_punto_{ed_ver}",
     )
@@ -1445,19 +1526,19 @@ def render_tab_prefactura(modo_auditor=False):
         )
     with c_info:
         st.caption(
-            "Exporta **Prefactura_Quincenal** (días separados por comas, horas extras y glosas) + "
-            "**Respaldo_Auditoria_Diaria** con las 4 marcaciones horarias."
+            "Exporta **Prefactura_Quincenal** (con compensación de faltantes en extras) + "
+            "**Respaldo_Auditoria_Diaria** (incluye horas nocturnas para control interno)."
         )
 
 
 def render_tab_estadisticas_dias():
-    st.subheader("📊 Estadística Operativa por Día de la Semana")
+    st.subheader("📊 Estadística Operativa por Día de la Semana y Control Interno")
     st.caption(
-        "Identifica qué días de la semana (Lunes a Domingo) presentan mayor demanda de turnos, "
-        "apoyos y horas extras sin limitar los refuerzos a un solo día fijo."
+        "Analiza la demanda operativa por día de la semana y el acumulado interno de horas nocturnas "
+        "(7:00 p. m. a 6:00 a. m.) para nómina de SERGEM."
     )
 
-    df_reg = st.session_state.registros_diarios.copy()
+    df_reg = normalizar_df_registros(st.session_state.registros_diarios.copy())
     if df_reg.empty:
         st.info("Aún no hay registros diarios suficientes para calcular estadísticas.")
         return
@@ -1467,7 +1548,8 @@ def render_tab_estadisticas_dias():
         .agg(
             Turnos_Registrados=("ID_Reg", "count"),
             Total_Horas_Netas=("Horas Netas", "sum"),
-            Total_Horas_Extras=("Horas Extras", "sum"),
+            Balance_Horas_Extras=("Horas Extras", "sum"),
+            Horas_Nocturnas_7pm=("Horas Nocturnas (7pm-6am)", "sum"),
         )
     )
     resumen_dias["Orden"] = resumen_dias["Día Semana"].apply(
@@ -1475,11 +1557,29 @@ def render_tab_estadisticas_dias():
     )
     resumen_dias = resumen_dias.sort_values("Orden").drop(columns=["Orden"])
 
-    c1, c2 = st.columns([1.2, 1.8])
+    c1, c2 = st.columns([1.35, 1.65])
     with c1:
         st.dataframe(resumen_dias, use_container_width=True, hide_index=True)
     with c2:
-        st.bar_chart(resumen_dias.set_index("Día Semana")[["Turnos_Registrados", "Total_Horas_Extras"]])
+        st.bar_chart(resumen_dias.set_index("Día Semana")[["Turnos_Registrados", "Balance_Horas_Extras", "Horas_Nocturnas_7pm"]])
+
+    st.divider()
+    st.subheader("🌙 Resumen Interno de Nómina por Colaborador (Control SERGEM)")
+    st.caption("Consolidado de horas productivas, balance de extras (compensando faltantes ordinarios) y horas nocturnas (7:00 p. m. – 6:00 a. m.).")
+    aprob = df_reg[df_reg["Validación"] == "Aprobado"]
+    if not aprob.empty:
+        resumen_nomina = (
+            aprob.groupby(["Cédula", "Mensajero", "Sede", "Vinculación" if "Vinculación" in aprob.columns else "Vehículo"], as_index=False)
+            .agg(
+                Dias_Aprobados=("ID_Reg", "count"),
+                Horas_Netas_Totales=("Horas Netas", "sum"),
+                Balance_Extras=("Horas Extras", "sum"),
+                Horas_Dom_Fest=("Horas Dom/Fest", "sum"),
+                Horas_Nocturnas_7pm_6am=("Horas Nocturnas (7pm-6am)", "sum"),
+            )
+        )
+        resumen_nomina["Extras_Netas_A_Pagar"] = resumen_nomina["Balance_Extras"].apply(lambda x: round(max(0.0, x), 2))
+        st.dataframe(resumen_nomina, use_container_width=True, hide_index=True)
 
 
 def render_tab_personal():
@@ -1656,7 +1756,7 @@ def render_tab_tarifas():
     c_j1, c_j2 = st.columns([1, 2.5])
     with c_j1:
         st.session_state.jornada_base = st.number_input(
-            "Jornada Ordinaria Base (horas/día):",
+            "Jornada Productiva Base (horas/día):",
             min_value=4.0,
             max_value=12.0,
             value=float(st.session_state.jornada_base),
@@ -1664,8 +1764,9 @@ def render_tab_tarifas():
         )
     with c_j2:
         st.caption(
-            "A partir de estas horas netas diarias (descontado el almuerzo), el sistema liquida "
-            "automáticamente **Horas Extras**. Los domingos y festivos aplican tarifa fija + recargo horario."
+            "Regla vigente: **7.0 horas productivas diarias** (descontando el almuerzo real). "
+            "En días ordinarios, el tiempo faltante (<7h) se resta al final del total de horas extras. "
+            "En domingos y festivos no se descuenta tiempo faltante."
         )
 
     ed_ver = st.session_state.get("ed_ver", 0)
@@ -1731,7 +1832,7 @@ def render_tab_digitacion_rapida():
         h_in = c2.time_input("Ingreso:", value=time(7, 0), key="adm_h_in")
         h_sa = c3.time_input("Salida Alm.:", value=time(12, 0), key="adm_h_sa")
         h_ra = c4.time_input("Regreso Alm.:", value=time(13, 0), key="adm_h_ra")
-        h_out = c5.time_input("Salida Turno:", value=time(17, 0), key="adm_h_out")
+        h_out = c5.time_input("Salida Turno:", value=time(16, 30), key="adm_h_out")
 
         c_obs, c_est = st.columns([2.2, 1])
         obs_adm = c_obs.text_input("Observación / Planilla:", placeholder="Ej. Cargado desde planilla física #104")
@@ -1763,6 +1864,7 @@ def render_tab_digitacion_rapida():
                     "Horas Netas": calc["horas_netas"],
                     "Horas Extras": calc["horas_extras"],
                     "Horas Dom/Fest": calc["horas_recargo_df"],
+                    "Horas Nocturnas (7pm-6am)": calc["horas_nocturnas"],
                     "Validación": est_adm,
                     "Observación / Soporte": obs_adm.strip() if obs_adm.strip() else "Cargado por Administración",
                     "Registrado_En": ahora_colombia().strftime("%Y-%m-%d %H:%M:%S"),
@@ -1822,8 +1924,8 @@ else:
 
         st.divider()
         st.info(
-            "⏱️ **Cálculo automático:** El trabajador marca sus 4 horas; el sistema liquida extras, "
-            "festivos y día de la semana en tiempo real (Hora Colombia)."
+            "⏱️ **Reglas vigentes:** Jornada base de **7.0 h productivas**, compensación automática de "
+            "faltantes ordinarios contra extras, festivos sin descuento y control nocturno desde las **7:00 p.m.**"
         )
         st.caption("Desarrollado por **Gestión Logik**")
 
@@ -1849,7 +1951,7 @@ else:
                 "📊 1. Prefactura y Glosas",
                 "✅ 2. Marcaciones Diarias",
                 "⚡ 3. Digitación Rápida",
-                "📈 4. Estadística por Día",
+                "📈 4. Estadística y Nómina",
                 "👥 5. Personal y Usuarios",
                 "💲 6. Tarifas y Jornada",
             ]
