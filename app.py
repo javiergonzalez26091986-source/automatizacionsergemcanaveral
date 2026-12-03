@@ -13,7 +13,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.6_hora_colombia_y_login_rapido"
+SCHEMA_VERSION = "v3.7_sidebar_movil_y_accesos_directos"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -125,15 +125,10 @@ st.markdown(
     """
     <style>
     /* =========================================================================
-       OCULTAR ELEMENTOS NATIVOS DE STREAMLIT (Header, Stop, Share, GitHub, Footer)
+       OCULTAR SOLO ELEMENTOS SECUNDARIOS SIN ROMPER EL BOTÓN DE ABRIR SIDEBAR
        ========================================================================= */
     #MainMenu {visibility: hidden !important; display: none !important;}
     footer {visibility: hidden !important; display: none !important;}
-    header[data-testid="stHeader"] {
-        background: transparent !important;
-        height: 0px !important;
-        visibility: hidden !important;
-    }
     [data-testid="stToolbar"],
     [data-testid="stDecoration"],
     [data-testid="stStatusWidget"],
@@ -144,11 +139,41 @@ st.markdown(
         display: none !important;
         visibility: hidden !important;
     }
-    button[data-testid="stSidebarCollapseButton"],
-    div[data-testid="collapsedControl"] {
+
+    /* Mantener el header transparente pero accesible para el botón de expandir sidebar */
+    header[data-testid="stHeader"] {
+        background: transparent !important;
+        background-color: transparent !important;
+        border-bottom: none !important;
+        pointer-events: none !important;
+    }
+    header[data-testid="stHeader"] * {
+        pointer-events: auto !important;
+    }
+
+    /* Asegurar visibilidad y clicabilidad del control para reabrir el sidebar en PC y móvil */
+    [data-testid="stSidebarCollapsedControl"],
+    [data-testid="stSidebarCollapsedControl"] button,
+    [data-testid="stExpandSidebarButton"],
+    button[data-testid="stSidebarCollapseButton"] {
         visibility: visible !important;
         display: flex !important;
-        z-index: 9999 !important;
+        opacity: 1 !important;
+        z-index: 1000001 !important;
+        pointer-events: auto !important;
+    }
+    [data-testid="stSidebarCollapsedControl"] button,
+    [data-testid="stExpandSidebarButton"] {
+        background-color: #0F2942 !important;
+        color: #FFFFFF !important;
+        border: 1px solid #FFFFFF !important;
+        border-radius: 8px !important;
+        box-shadow: 0 2px 8px rgba(15, 41, 66, 0.25) !important;
+    }
+    [data-testid="stSidebarCollapsedControl"] button *,
+    [data-testid="stExpandSidebarButton"] * {
+        color: #FFFFFF !important;
+        fill: #FFFFFF !important;
     }
 
     /* =========================================================================
@@ -159,11 +184,12 @@ st.markdown(
         color: #1A202C !important;
     }
     .block-container {
-        padding-top: 1.25rem !important;
+        padding-top: 2.2rem !important;
     }
     section[data-testid="stSidebar"] {
         background-color: #FFFFFF !important;
         border-right: 1px solid #E2E8F0 !important;
+        z-index: 1000000 !important;
     }
     section[data-testid="stSidebar"] * {
         color: #1A202C !important;
@@ -922,7 +948,6 @@ def render_login():
                     ced_limpia = _limpiar_texto_id(cedula_in.replace(".", ""))
                     pin_limpio = _limpiar_texto_id(pin_in)
 
-                    # 1. Validación inmediata si no digitaron datos (cero espera)
                     if not ced_limpia or not pin_limpio:
                         st.warning("⚠️ Por favor digita tu número de cédula y tu PIN antes de ingresar.")
                     else:
@@ -931,7 +956,6 @@ def render_login():
                             (df_p["Cédula"].apply(_limpiar_texto_id) == ced_limpia)
                             & (df_p["PIN"].apply(_limpiar_texto_id) == pin_limpio)
                         ]
-                        # Solo consulta la nube si no está en la base ya cargada en memoria
                         if match.empty:
                             estado_login_placeholder.markdown(
                                 '<div class="login-loading-box">⏳ Verificando credenciales en línea, por favor espere...</div>',
@@ -977,7 +1001,6 @@ def render_login():
                     usr_clean = user_in.strip().lower()
                     pwd_clean = pass_in.strip()
 
-                    # 1. Validación inmediata si no digitaron datos (cero espera)
                     if not usr_clean or not pwd_clean:
                         st.warning("⚠️ Por favor digita tu usuario y contraseña antes de ingresar.")
                     else:
@@ -987,7 +1010,6 @@ def render_login():
                             & (df_u["Usuario"].str.lower() == usr_clean)
                             & (df_u["Clave"] == pwd_clean)
                         ]
-                        # Solo consulta la nube si no está en la base ya cargada en memoria
                         if match_u.empty:
                             estado_login_placeholder.markdown(
                                 '<div class="login-loading-box">⏳ Verificando credenciales en línea, por favor espere...</div>',
@@ -1076,12 +1098,28 @@ def render_vista_trabajador():
 
     mostrar_aviso_pendiente()
 
-    st.markdown(
-        f'<div class="role-strip">👷 <b>Bienvenido, {info_usr["Nombre Completo"]}</b> | '
-        f'📍 Sede: <b>{info_usr["Sede"]}</b> | 🚚 Vehículo: <b>{info_usr["Vehículo"]}</b> | '
-        f'📋 {info_usr["Vinculación"]}</div>',
-        unsafe_allow_html=True,
-    )
+    c_saludo, c_btn_sync, c_btn_salir = st.columns([4.5, 1.1, 1.1])
+    with c_saludo:
+        st.markdown(
+            f'<div class="role-strip">👷 <b>Bienvenido, {info_usr["Nombre Completo"]}</b> | '
+            f'📍 Sede: <b>{info_usr["Sede"]}</b> | 🚚 Vehículo: <b>{info_usr["Vehículo"]}</b> | '
+            f'📋 {info_usr["Vinculación"]}</div>',
+            unsafe_allow_html=True,
+        )
+    with c_btn_sync:
+        if st.button("🔄 Sincronizar", use_container_width=True, key="btn_sync_trab"):
+            sincronizar_todo_desde_nube(mostrar_toast=True)
+            st.rerun()
+    with c_btn_salir:
+        if st.button("🚪 Salir", use_container_width=True, key="btn_salir_trab"):
+            st.session_state.auth = {
+                "autenticado": False,
+                "rol": None,
+                "nombre": None,
+                "cedula": None,
+                "sede_asignada": "Todas",
+            }
+            st.rerun()
 
     col_form, col_hist = st.columns([1.15, 1.85])
 
