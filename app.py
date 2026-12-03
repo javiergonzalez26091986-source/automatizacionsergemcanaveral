@@ -13,7 +13,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.9_filtros_mes_autoconciliacion_y_barra_global"
+SCHEMA_VERSION = "v3.10_sesion_persistente_y_antiduplicados"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -380,7 +380,6 @@ st.markdown(
 
 
 def render_encabezado_corporativo(mostrar_badges: bool = True):
-    """Renderiza el encabezado superior con los logos de SERGEM y Supermercados Cañaveral."""
     uri_sergem = _imagen_a_data_uri(RUTA_LOGO_SERGEM)
     uri_canaveral = _imagen_a_data_uri(RUTA_LOGO_CANAVERAL)
 
@@ -425,8 +424,34 @@ def render_encabezado_corporativo(mostrar_badges: bool = True):
     st.markdown(html_banner, unsafe_allow_html=True)
 
 
+def guardar_sesion_url(auth_dict: dict):
+    """Guarda un identificador de sesión en la URL para sobrevivir recargas del navegador móvil."""
+    try:
+        if auth_dict.get("autenticado"):
+            rol = auth_dict.get("rol", "")
+            ident = auth_dict.get("cedula") or auth_dict.get("usuario") or ""
+            st.query_params["sid"] = f"{rol}:{ident}"
+        else:
+            if "sid" in st.query_params:
+                del st.query_params["sid"]
+    except Exception:
+        pass
+
+
+def cerrar_sesion_completa():
+    st.session_state.auth = {
+        "autenticado": False,
+        "rol": None,
+        "nombre": None,
+        "cedula": None,
+        "usuario": None,
+        "sede_asignada": "Todas",
+    }
+    guardar_sesion_url(st.session_state.auth)
+    st.rerun()
+
+
 def render_barra_usuario_y_acciones(texto_html_strip: str, key_prefix: str):
-    """Renderiza el cintillo del rol activo junto con los botones globales Sincronizar y Salir."""
     c_strip, c_sync, c_salir = st.columns([4.6, 1.05, 0.95])
     with c_strip:
         st.markdown(f'<div class="role-strip">{texto_html_strip}</div>', unsafe_allow_html=True)
@@ -436,14 +461,7 @@ def render_barra_usuario_y_acciones(texto_html_strip: str, key_prefix: str):
             st.rerun()
     with c_salir:
         if st.button("🚪 Salir", use_container_width=True, key=f"btn_salir_{key_prefix}"):
-            st.session_state.auth = {
-                "autenticado": False,
-                "rol": None,
-                "nombre": None,
-                "cedula": None,
-                "sede_asignada": "Todas",
-            }
-            st.rerun()
+            cerrar_sesion_completa()
 
 
 # ==============================================================================
@@ -485,7 +503,6 @@ def _normalizar_hora_str(val) -> str:
 
 
 def _etiqueta_mes_desde_fecha(fecha_str: str) -> str:
-    """Convierte '2026-12-03' en '2026-12 (Diciembre 2026)'."""
     f = _normalizar_fecha_str(fecha_str)
     if len(f) < 7 or "-" not in f:
         return "Sin fecha"
@@ -496,7 +513,6 @@ def _etiqueta_mes_desde_fecha(fecha_str: str) -> str:
 
 
 def _etiqueta_mes_desde_quincena(quincena_str: str) -> str:
-    """Convierte '01-15 Dic 2026' en '2026-12 (Diciembre 2026)'."""
     mapa_abr = {
         "Ene": ("01", "Enero"), "Feb": ("02", "Febrero"), "Mar": ("03", "Marzo"),
         "Abr": ("04", "Abril"), "May": ("05", "Mayo"), "Jun": ("06", "Junio"),
@@ -586,7 +602,7 @@ def leer_hoja_nube(nombre_hoja: str) -> tuple[bool, pd.DataFrame, str]:
     if not APPS_SCRIPT_URL:
         return False, pd.DataFrame(), "APPS_SCRIPT_URL no configurada en Secrets."
     try:
-        resp = requests.get(APPS_SCRIPT_URL, params={"sheet": nombre_hoja}, timeout=12)
+        resp = requests.get(APPS_SCRIPT_URL, params={"sheet": nombre_hoja}, timeout=20)
         resp.raise_for_status()
         payload = resp.json()
         if not payload.get("ok"):
@@ -609,7 +625,7 @@ def guardar_fila_nube(nombre_hoja: str, row_dict: dict, usuario: str) -> dict:
                 "row": row_dict,
                 "usuario": usuario,
             },
-            timeout=15,
+            timeout=20,
         )
         resp.raise_for_status()
         return resp.json()
@@ -630,7 +646,7 @@ def reemplazar_hoja_nube(nombre_hoja: str, df: pd.DataFrame, usuario: str) -> di
                 "rows": registros,
                 "usuario": usuario,
             },
-            timeout=18,
+            timeout=22,
         )
         resp.raise_for_status()
         return resp.json()
@@ -662,8 +678,11 @@ def sincronizar_todo_desde_nube(mostrar_toast: bool = False):
 
     if ok_r:
         st.session_state.registros_diarios = normalizar_df_registros(df_r)
-    elif "registros_diarios" not in st.session_state:
-        st.session_state.registros_diarios = pd.DataFrame(columns=COLS_REGISTROS)
+        st.session_state.registros_sincronizados = True
+    else:
+        st.session_state.registros_sincronizados = False
+        if "registros_diarios" not in st.session_state:
+            st.session_state.registros_diarios = pd.DataFrame(columns=COLS_REGISTROS)
 
     if ok_f:
         st.session_state.prefactura_q1 = normalizar_df_prefactura(df_f)
@@ -679,6 +698,50 @@ def sincronizar_todo_desde_nube(mostrar_toast: bool = False):
     st.session_state.ultima_sincro = ahora_colombia().strftime("%I:%M:%S %p")
     if mostrar_toast and ok_p:
         st.toast("Datos sincronizados con Google Sheets (Hora Colombia).", icon="☁️")
+
+
+def restaurar_sesion_desde_url():
+    """Restaura la sesión si existe ?sid=rol:identificador en la URL tras recargar."""
+    if st.session_state.auth.get("autenticado"):
+        return
+    try:
+        sid = st.query_params.get("sid", "")
+    except Exception:
+        sid = ""
+    if not sid or ":" not in sid:
+        return
+
+    rol, ident = sid.split(":", 1)
+    if rol == "trabajador":
+        df_p = st.session_state.get("personal", pd.DataFrame())
+        if not df_p.empty:
+            m = df_p[(df_p["Cédula"].apply(_limpiar_texto_id) == ident) & (df_p["Estado"] == "Activo")]
+            if not m.empty:
+                st.session_state.auth = {
+                    "autenticado": True,
+                    "rol": "trabajador",
+                    "nombre": m.iloc[0]["Nombre Completo"],
+                    "cedula": m.iloc[0]["Cédula"],
+                    "usuario": None,
+                    "sede_asignada": m.iloc[0]["Sede"],
+                }
+    elif rol in ("admin_sergem", "encargado_punto", "auditor_canaveral"):
+        df_u = st.session_state.get("usuarios_admin", pd.DataFrame())
+        if not df_u.empty:
+            m = df_u[
+                (df_u["Rol"] == rol)
+                & (df_u["Usuario"].str.lower() == ident.lower())
+                & (df_u["Estado"] == "Activo")
+            ]
+            if not m.empty:
+                st.session_state.auth = {
+                    "autenticado": True,
+                    "rol": rol,
+                    "nombre": m.iloc[0]["Nombre_Mostrar"],
+                    "cedula": None,
+                    "usuario": m.iloc[0]["Usuario"],
+                    "sede_asignada": m.iloc[0]["Sede_Asignada"] or "Todas",
+                }
 
 
 def mostrar_aviso_pendiente():
@@ -786,7 +849,7 @@ def init_state():
         for k in [
             "auth", "jornada_base", "tarifas", "personal",
             "registros_diarios", "prefactura_q1", "usuarios_admin",
-            "nube_cargada", "ed_ver", "flash_msg",
+            "nube_cargada", "ed_ver", "flash_msg", "registros_sincronizados",
         ]:
             if k in st.session_state:
                 del st.session_state[k]
@@ -801,6 +864,7 @@ def init_state():
             "rol": None,
             "nombre": None,
             "cedula": None,
+            "usuario": None,
             "sede_asignada": "Todas",
         }
 
@@ -811,11 +875,19 @@ def init_state():
         sincronizar_todo_desde_nube(mostrar_toast=False)
         st.session_state.nube_cargada = True
 
+    restaurar_sesion_desde_url()
+
 
 init_state()
 
 
-def existe_turno_duplicado(cedula: str, fecha_str: str) -> bool:
+def existe_turno_duplicado(cedula: str, fecha_str: str, consultar_nube_si_vacio: bool = True) -> bool:
+    if consultar_nube_si_vacio and not st.session_state.get("registros_sincronizados", False):
+        ok_r, df_r, _ = leer_hoja_nube("Registros_Diarios")
+        if ok_r:
+            st.session_state.registros_diarios = normalizar_df_registros(df_r)
+            st.session_state.registros_sincronizados = True
+
     df_reg = st.session_state.registros_diarios
     if df_reg.empty:
         return False
@@ -840,7 +912,7 @@ def generar_siguiente_id_registro() -> str:
                         max_num = num
                 except ValueError:
                     pass
-    return f"REG-{max_num + 1:03d}"
+    return f"REG-{max_num + 1:04d}"
 
 
 def consolidar_desde_registros_aprobados() -> pd.DataFrame:
@@ -1010,7 +1082,7 @@ def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFram
 
 
 # ==============================================================================
-# 6. PANTALLA DE INICIO DE SESIÓN (VALIDACIÓN INSTANTÁNEA DE CAMPOS VACÍOS)
+# 6. PANTALLA DE INICIO DE SESIÓN
 # ==============================================================================
 def render_login():
     render_encabezado_corporativo(mostrar_badges=False)
@@ -1076,8 +1148,10 @@ def render_login():
                                 "rol": "trabajador",
                                 "nombre": match.iloc[0]["Nombre Completo"],
                                 "cedula": match.iloc[0]["Cédula"],
+                                "usuario": None,
                                 "sede_asignada": match.iloc[0]["Sede"],
                             }
+                            guardar_sesion_url(st.session_state.auth)
                             st.rerun()
 
         else:
@@ -1131,8 +1205,10 @@ def render_login():
                                 "rol": rol_key,
                                 "nombre": match_u.iloc[0]["Nombre_Mostrar"],
                                 "cedula": None,
+                                "usuario": match_u.iloc[0]["Usuario"],
                                 "sede_asignada": match_u.iloc[0]["Sede_Asignada"] or "Todas",
                             }
+                            guardar_sesion_url(st.session_state.auth)
                             st.rerun()
 
 
@@ -1161,13 +1237,9 @@ def dialogo_confirmar_turno(registro_pendiente: dict):
     )
     c1, c2 = st.columns(2)
     if c1.button("✅ Sí, Guardar Turno", type="primary", use_container_width=True, key="btn_confirm_modal"):
-        if existe_turno_duplicado(registro_pendiente["Cédula"], registro_pendiente["Fecha"]):
-            st.error("⚠️ Este turno ya fue registrado previamente para esta fecha.")
-            return
-
         msg_guardando = st.empty()
         msg_guardando.markdown(
-            '<div class="login-loading-box">⏳ Guardando marcación en el sistema, por favor espere...</div>',
+            '<div class="login-loading-box">⏳ Verificando y guardando marcación en la nube, por favor espere...</div>',
             unsafe_allow_html=True,
         )
         res = guardar_fila_nube(
@@ -1185,7 +1257,8 @@ def dialogo_confirmar_turno(registro_pendiente: dict):
             st.rerun()
         else:
             msg_guardando.empty()
-            st.error(f"No se pudo guardar: {res.get('error', 'Error de conexión')}")
+            sincronizar_todo_desde_nube(mostrar_toast=False)
+            st.error(f"⚠️ {res.get('error', 'No se pudo guardar el turno.')}")
 
     if c2.button("✏️ Corregir Datos", use_container_width=True, key="btn_cancel_modal"):
         st.rerun()
@@ -1221,7 +1294,7 @@ def render_vista_trabajador():
         fecha_hoy_co = hoy_colombia()
         fecha_op = st.date_input("Fecha del turno:", value=fecha_hoy_co, max_value=fecha_hoy_co)
         fecha_str = fecha_op.strftime("%Y-%m-%d")
-        ya_registrado = existe_turno_duplicado(cedula_usr, fecha_str)
+        ya_registrado = existe_turno_duplicado(cedula_usr, fecha_str, consultar_nube_si_vacio=True)
 
         c1, c2 = st.columns(2)
         h_ing = c1.time_input("1. Hora de Ingreso:", value=time(7, 0))
@@ -1316,7 +1389,7 @@ def render_vista_trabajador():
 
 
 # ==============================================================================
-# 8. MÓDULO ENCARGADO DE PUNTO / MARCACIONES DIARIAS (CON FILTROS Y AUTOCONCILIACIÓN)
+# 8. MÓDULO ENCARGADO DE PUNTO / MARCACIONES DIARIAS
 # ==============================================================================
 def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
     sede_asignada = st.session_state.auth.get("sede_asignada", "Todas")
@@ -1347,7 +1420,6 @@ def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
 
     df_base["_Mes"] = df_base["Fecha"].apply(_etiqueta_mes_desde_fecha)
 
-    # Barra de filtros de Marcaciones Diarias
     cf1, cf2, cf3, cf4 = st.columns([1.2, 1.1, 1.1, 1.4])
     with cf1:
         meses_disp = sorted(df_base["_Mes"].unique().tolist(), reverse=True)
@@ -1430,7 +1502,12 @@ def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
     if st.button("💾 Confirmar Validaciones y Actualizar Prefactura", type="primary"):
         df_maestro_upd = normalizar_df_registros(st.session_state.registros_diarios.copy())
         for _, fila_ed in edit_reg.iterrows():
-            mask = df_maestro_upd["ID_Reg"] == fila_ed["ID_Reg"]
+            mask = (
+                (df_maestro_upd["ID_Reg"] == fila_ed["ID_Reg"])
+                & (df_maestro_upd["Cédula"] == fila_ed["Cédula"])
+                & (df_maestro_upd["Fecha"] == fila_ed["Fecha"])
+                & (df_maestro_upd["Ingreso"] == fila_ed["Ingreso"])
+            )
             df_maestro_upd.loc[mask, "Validación"] = fila_ed["Validación"]
             df_maestro_upd.loc[mask, "Observación / Soporte"] = fila_ed["Observación / Soporte"]
 
@@ -1446,7 +1523,6 @@ def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
         )
         if res.get("ok"):
             st.session_state.registros_diarios = df_maestro_upd
-            # Auto-consolidar Prefactura con los turnos aprobados
             df_pref_auto = consolidar_desde_registros_aprobados()
             res_pf = reemplazar_hoja_nube(
                 "Prefactura",
@@ -2003,7 +2079,7 @@ def render_tab_digitacion_rapida():
         if st.form_submit_button("💾 Guardar Turno", type="primary", use_container_width=True):
             persona = opciones_pers[sel_label]
             f_str = f_turno.strftime("%Y-%m-%d")
-            if existe_turno_duplicado(persona["Cédula"], f_str):
+            if existe_turno_duplicado(persona["Cédula"], f_str, consultar_nube_si_vacio=True):
                 st.error(f"⚠️ Ya existe un turno registrado para {persona['Nombre Completo']} en la fecha {f_str}.")
             else:
                 calc = calcular_jornada_automatica(
@@ -2075,14 +2151,7 @@ else:
             sincronizar_todo_desde_nube(mostrar_toast=True)
             st.rerun()
         if c_sb2.button("🚪 Salir", use_container_width=True, key="sb_salir"):
-            st.session_state.auth = {
-                "autenticado": False,
-                "rol": None,
-                "nombre": None,
-                "cedula": None,
-                "sede_asignada": "Todas",
-            }
-            st.rerun()
+            cerrar_sesion_completa()
 
         if st.session_state.get("nube_conectada"):
             st.caption(f"🟢 Base sincronizada ({st.session_state.get('ultima_sincro', '')} CO)")
