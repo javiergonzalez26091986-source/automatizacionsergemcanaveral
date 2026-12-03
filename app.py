@@ -13,7 +13,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.8_reglas_7h_compensacion_y_nocturnas"
+SCHEMA_VERSION = "v3.9_filtros_mes_autoconciliacion_y_barra_global"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -67,6 +67,12 @@ FESTIVOS_COLOMBIA = {
     "2026-05-01", "2026-05-18", "2026-06-08", "2026-06-15", "2026-06-29",
     "2026-07-20", "2026-08-07", "2026-08-17", "2026-10-12", "2026-11-02",
     "2026-11-16", "2026-12-08", "2026-12-25",
+}
+
+MESES_NOMBRES = {
+    "01": "Enero", "02": "Febrero", "03": "Marzo", "04": "Abril",
+    "05": "Mayo", "06": "Junio", "07": "Julio", "08": "Agosto",
+    "09": "Septiembre", "10": "Octubre", "11": "Noviembre", "12": "Diciembre",
 }
 
 COLS_PERSONAL = [
@@ -199,7 +205,7 @@ st.markdown(
         border: 1px solid #DCE4EC;
         border-radius: 14px;
         overflow: hidden;
-        margin-bottom: 1.25rem;
+        margin-bottom: 1.1rem;
         box-shadow: 0 4px 14px rgba(15, 41, 66, 0.10);
     }
     .corp-logos-bar {
@@ -207,7 +213,7 @@ st.markdown(
         align-items: center;
         justify-content: space-between;
         gap: 1.25rem;
-        padding: 0.95rem 1.75rem;
+        padding: 0.9rem 1.75rem;
         background-color: #FFFFFF;
         border-bottom: 3px solid #D32F2F;
         flex-wrap: wrap;
@@ -256,7 +262,7 @@ st.markdown(
     }
     .corp-sub-banner {
         background: linear-gradient(135deg, #0F2942 0%, #1E4E79 100%);
-        padding: 0.85rem 1.75rem;
+        padding: 0.8rem 1.75rem;
         display: flex;
         align-items: center;
         justify-content: space-between;
@@ -283,9 +289,9 @@ st.markdown(
     .role-strip {
         background-color: #EBF8FF;
         border-left: 4px solid #2B6CB0;
-        padding: 0.65rem 1rem;
+        padding: 0.62rem 1rem;
         border-radius: 8px;
-        margin-bottom: 1rem;
+        margin-bottom: 0.75rem;
         color: #1A365D !important;
         font-size: 0.9rem;
     }
@@ -327,6 +333,7 @@ st.markdown(
         background-color: #E2E8F0 !important;
         padding: 6px;
         border-radius: 10px;
+        flex-wrap: wrap;
     }
     .stTabs [data-baseweb="tab"] {
         border-radius: 8px;
@@ -418,6 +425,27 @@ def render_encabezado_corporativo(mostrar_badges: bool = True):
     st.markdown(html_banner, unsafe_allow_html=True)
 
 
+def render_barra_usuario_y_acciones(texto_html_strip: str, key_prefix: str):
+    """Renderiza el cintillo del rol activo junto con los botones globales Sincronizar y Salir."""
+    c_strip, c_sync, c_salir = st.columns([4.6, 1.05, 0.95])
+    with c_strip:
+        st.markdown(f'<div class="role-strip">{texto_html_strip}</div>', unsafe_allow_html=True)
+    with c_sync:
+        if st.button("🔄 Sincronizar", use_container_width=True, key=f"btn_sync_{key_prefix}"):
+            sincronizar_todo_desde_nube(mostrar_toast=True)
+            st.rerun()
+    with c_salir:
+        if st.button("🚪 Salir", use_container_width=True, key=f"btn_salir_{key_prefix}"):
+            st.session_state.auth = {
+                "autenticado": False,
+                "rol": None,
+                "nombre": None,
+                "cedula": None,
+                "sede_asignada": "Todas",
+            }
+            st.rerun()
+
+
 # ==============================================================================
 # 3. CAPA DE PERSISTENCIA CON GOOGLE SHEETS (APPS SCRIPT WEB APP)
 # ==============================================================================
@@ -454,6 +482,33 @@ def _normalizar_hora_str(val) -> str:
         except Exception:
             pass
     return s[:5]
+
+
+def _etiqueta_mes_desde_fecha(fecha_str: str) -> str:
+    """Convierte '2026-12-03' en '2026-12 (Diciembre 2026)'."""
+    f = _normalizar_fecha_str(fecha_str)
+    if len(f) < 7 or "-" not in f:
+        return "Sin fecha"
+    partes = f.split("-")
+    anio, mes = partes[0], partes[1]
+    nombre_mes = MESES_NOMBRES.get(mes, mes)
+    return f"{anio}-{mes} ({nombre_mes} {anio})"
+
+
+def _etiqueta_mes_desde_quincena(quincena_str: str) -> str:
+    """Convierte '01-15 Dic 2026' en '2026-12 (Diciembre 2026)'."""
+    mapa_abr = {
+        "Ene": ("01", "Enero"), "Feb": ("02", "Febrero"), "Mar": ("03", "Marzo"),
+        "Abr": ("04", "Abril"), "May": ("05", "Mayo"), "Jun": ("06", "Junio"),
+        "Jul": ("07", "Julio"), "Ago": ("08", "Agosto"), "Sep": ("09", "Septiembre"),
+        "Oct": ("10", "Octubre"), "Nov": ("11", "Noviembre"), "Dic": ("12", "Diciembre"),
+    }
+    partes = str(quincena_str).strip().split()
+    if len(partes) == 3 and partes[1] in mapa_abr:
+        num_m, nom_m = mapa_abr[partes[1]]
+        anio = partes[2]
+        return f"{anio}-{num_m} ({nom_m} {anio})"
+    return str(quincena_str)
 
 
 def normalizar_df_personal(df: pd.DataFrame) -> pd.DataFrame:
@@ -656,10 +711,6 @@ def _calcular_horas_nocturnas(
     dt_reg_alm: datetime,
     dt_sal: datetime,
 ) -> float:
-    """
-    Calcula las horas trabajadas (descontando almuerzo) dentro de la franja nocturna
-    vigente en Colombia (Ley 2466 de 2025: 19:00 a 06:00).
-    """
     tramos_trabajo = [(dt_ing, dt_sal_alm), (dt_reg_alm, dt_sal)]
     ventanas_nocturnas = [
         (datetime.combine(fecha_op - timedelta(days=1), time(19, 0)), datetime.combine(fecha_op, time(6, 0))),
@@ -681,16 +732,6 @@ def calcular_jornada_automatica(
     h_salida: time,
     jornada_base: float = 7.0,
 ) -> dict:
-    """
-    Reglas operativas SERGEM - Cañaveral:
-    - Jornada base productiva: 7.0 horas (descontando el tiempo real de almuerzo).
-    - Días Ordinarios: > 7h suma extra (+); < 7h deja saldo negativo (-) para restar
-      al final del total de horas extras quincenales.
-    - Domingos / Festivos: aunque trabajen 4, 5 o 6 horas, NO se descuenta tiempo faltante;
-      se registran las horas trabajadas para recargo dominical/festivo y horas extras = 0
-      (salvo que excedan las 7h).
-    - Horas Nocturnas (19:00 a 06:00): control interno para nómina SERGEM.
-    """
     dt_ing = datetime.combine(fecha_op, h_ingreso)
     dt_sal_alm = datetime.combine(fecha_op, h_sal_almuerzo)
     dt_reg_alm = datetime.combine(fecha_op, h_reg_almuerzo)
@@ -713,11 +754,9 @@ def calcular_jornada_automatica(
     tipo_dia = "Domingo / Festivo" if es_dom_fest else "Ordinario"
 
     if es_dom_fest:
-        # En domingos y festivos nunca se resta tiempo faltante
         horas_extras = round(max(0.0, horas_netas - jornada_base), 2)
         horas_recargo_df = horas_netas
     else:
-        # En días ordinarios puede ser positivo (extra) o negativo (faltante para compensar)
         horas_extras = round(horas_netas - jornada_base, 2)
         horas_recargo_df = 0.0
 
@@ -765,7 +804,6 @@ def init_state():
             "sede_asignada": "Todas",
         }
 
-    # Jornada base productiva oficial: 7.0 horas diarias (42 horas semanales en 6 días)
     if "jornada_base" not in st.session_state:
         st.session_state.jornada_base = 7.0
 
@@ -827,7 +865,6 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
         dias_str = ",".join(str(d) for d in dias_unicos)
         cant_dias = len(dias_unicos)
 
-        # Suma neta de horas extras: compensa automáticamente los días ordinarios con saldo negativo (<7h)
         balance_he = round(grupo["Horas Extras"].sum(), 2)
         he_total = max(0.0, balance_he)
 
@@ -1165,28 +1202,12 @@ def render_vista_trabajador():
 
     mostrar_aviso_pendiente()
 
-    c_saludo, c_btn_sync, c_btn_salir = st.columns([4.5, 1.1, 1.1])
-    with c_saludo:
-        st.markdown(
-            f'<div class="role-strip">👷 <b>Bienvenido, {info_usr["Nombre Completo"]}</b> | '
-            f'📍 Sede: <b>{info_usr["Sede"]}</b> | 🚚 Vehículo: <b>{info_usr["Vehículo"]}</b> | '
-            f'📋 {info_usr["Vinculación"]}</div>',
-            unsafe_allow_html=True,
-        )
-    with c_btn_sync:
-        if st.button("🔄 Sincronizar", use_container_width=True, key="btn_sync_trab"):
-            sincronizar_todo_desde_nube(mostrar_toast=True)
-            st.rerun()
-    with c_btn_salir:
-        if st.button("🚪 Salir", use_container_width=True, key="btn_salir_trab"):
-            st.session_state.auth = {
-                "autenticado": False,
-                "rol": None,
-                "nombre": None,
-                "cedula": None,
-                "sede_asignada": "Todas",
-            }
-            st.rerun()
+    render_barra_usuario_y_acciones(
+        f'👷 <b>Bienvenido, {info_usr["Nombre Completo"]}</b> | '
+        f'📍 Sede: <b>{info_usr["Sede"]}</b> | 🚚 Vehículo: <b>{info_usr["Vehículo"]}</b> | '
+        f'📋 {info_usr["Vinculación"]}',
+        key_prefix="trab",
+    )
 
     col_form, col_hist = st.columns([1.15, 1.85])
 
@@ -1275,29 +1296,44 @@ def render_vista_trabajador():
         if df_reg.empty:
             st.info("Aún no tienes turnos registrados.")
         else:
-            mis_regs = df_reg[df_reg["Cédula"] == cedula_usr][
-                [
-                    "Fecha", "Día Semana", "Tipo Día", "Ingreso", "Salida Almuerzo",
-                    "Regreso Almuerzo", "Salida Turno", "Horas Netas", "Horas Extras",
-                    "Horas Nocturnas (7pm-6am)", "Validación", "Observación / Soporte",
-                ]
-            ].sort_values(by="Fecha", ascending=False)
-            st.dataframe(mis_regs, use_container_width=True, hide_index=True)
+            mis_regs = df_reg[df_reg["Cédula"] == cedula_usr].copy()
+            mis_regs["_Mes"] = mis_regs["Fecha"].apply(_etiqueta_mes_desde_fecha)
+            meses_disp = sorted(mis_regs["_Mes"].unique().tolist(), reverse=True)
+            mes_sel = st.selectbox("Filtrar por Mes:", ["Todos los meses"] + meses_disp, key="f_mes_trab")
+            if mes_sel != "Todos los meses":
+                mis_regs = mis_regs[mis_regs["_Mes"] == mes_sel]
+
+            cols_vista = [
+                "Fecha", "Día Semana", "Tipo Día", "Ingreso", "Salida Almuerzo",
+                "Regreso Almuerzo", "Salida Turno", "Horas Netas", "Horas Extras",
+                "Horas Nocturnas (7pm-6am)", "Validación", "Observación / Soporte",
+            ]
+            st.dataframe(
+                mis_regs[cols_vista].sort_values(by="Fecha", ascending=False),
+                use_container_width=True,
+                hide_index=True,
+            )
 
 
 # ==============================================================================
-# 8. MÓDULO ENCARGADO DE PUNTO: VALIDACIÓN DE MARCACIONES DIARIAS (EN LÍNEA)
+# 8. MÓDULO ENCARGADO DE PUNTO / MARCACIONES DIARIAS (CON FILTROS Y AUTOCONCILIACIÓN)
 # ==============================================================================
-def render_vista_encargado_punto():
+def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
     sede_asignada = st.session_state.auth.get("sede_asignada", "Todas")
     etiqueta_sede = f" (Sede: {sede_asignada})" if sede_asignada and sede_asignada != "Todas" else " (Todas las sedes)"
 
     mostrar_aviso_pendiente()
 
-    st.markdown(
-        f'<div class="role-strip">📋 <b>Panel Encargado de Punto{etiqueta_sede}</b> — Revisa las marcaciones enviadas por los trabajadores y aprueba los turnos antes de pasar a prefacturación.</div>',
-        unsafe_allow_html=True,
-    )
+    if mostrar_cintillo_superior:
+        render_barra_usuario_y_acciones(
+            f'📋 <b>Panel Encargado de Punto{etiqueta_sede}</b> — Revisa las marcaciones enviadas por los trabajadores y aprueba los turnos para liquidación.',
+            key_prefix="enc_punto",
+        )
+    else:
+        st.markdown(
+            f'<div class="role-strip">📋 <b>Validación de Marcaciones Diarias{etiqueta_sede}</b> — Al aprobar turnos y guardar, la <b>Prefactura</b> se actualiza automáticamente.</div>',
+            unsafe_allow_html=True,
+        )
 
     df_reg_completo = normalizar_df_registros(st.session_state.registros_diarios)
     if df_reg_completo.empty:
@@ -1305,25 +1341,70 @@ def render_vista_encargado_punto():
         return
 
     if sede_asignada and sede_asignada != "Todas":
-        df_reg = df_reg_completo[df_reg_completo["Sede"] == sede_asignada].copy()
+        df_base = df_reg_completo[df_reg_completo["Sede"] == sede_asignada].copy()
     else:
-        df_reg = df_reg_completo.copy()
+        df_base = df_reg_completo.copy()
+
+    df_base["_Mes"] = df_base["Fecha"].apply(_etiqueta_mes_desde_fecha)
+
+    # Barra de filtros de Marcaciones Diarias
+    cf1, cf2, cf3, cf4 = st.columns([1.2, 1.1, 1.1, 1.4])
+    with cf1:
+        meses_disp = sorted(df_base["_Mes"].unique().tolist(), reverse=True)
+        filtro_mes = st.selectbox("📅 Mes:", ["Todos los meses"] + meses_disp, key="f_mes_marc")
+    with cf2:
+        if not sede_asignada or sede_asignada == "Todas":
+            sedes_disp = sorted(df_base["Sede"].unique().tolist())
+            filtro_sede = st.selectbox("📍 Sede:", ["Todas las sedes"] + sedes_disp, key="f_sede_marc")
+        else:
+            filtro_sede = sede_asignada
+            st.text_input("📍 Sede asignada:", value=sede_asignada, disabled=True)
+    with cf3:
+        filtro_val = st.selectbox(
+            "✅ Estado Validación:",
+            ["Todos", "Pendiente Aprobación", "Aprobado", "Rechazado"],
+            key="f_val_marc",
+        )
+    with cf4:
+        filtro_buscar = st.text_input(
+            "🔎 Buscar Mensajero / Cédula:",
+            placeholder="Ej. Carlos o 1144...",
+            key="f_busq_marc",
+        ).strip().lower()
+
+    df_reg = df_base.copy()
+    if filtro_mes != "Todos los meses":
+        df_reg = df_reg[df_reg["_Mes"] == filtro_mes]
+    if filtro_sede != "Todas las sedes":
+        df_reg = df_reg[df_reg["Sede"] == filtro_sede]
+    if filtro_val != "Todos":
+        df_reg = df_reg[df_reg["Validación"] == filtro_val]
+    if filtro_buscar:
+        df_reg = df_reg[
+            df_reg["Mensajero"].str.lower().str.contains(filtro_buscar, na=False)
+            | df_reg["Cédula"].str.lower().str.contains(filtro_buscar, na=False)
+        ]
 
     pendientes = df_reg[df_reg["Validación"] == "Pendiente Aprobación"]
     aprobados = df_reg[df_reg["Validación"] == "Aprobado"]
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("⏳ Pendientes por Aprobar", f"{len(pendientes)} registros")
-    m2.metric("✅ Registros Aprobados", f"{len(aprobados)} registros")
-    m3.metric("⚡ Balance Extras en Revisión", f"{pendientes['Horas Extras'].sum() if not pendientes.empty else 0.0:.2f} h")
-    m4.metric("🌙 Horas Nocturnas (Aprob.)", f"{aprobados['Horas Nocturnas (7pm-6am)'].sum() if not aprobados.empty else 0.0:.2f} h")
+    m1.metric("⏳ Pendientes (Vista)", f"{len(pendientes)} registros")
+    m2.metric("✅ Aprobados (Vista)", f"{len(aprobados)} registros")
+    m3.metric("⚡ Balance Extras (Vista)", f"{df_reg['Horas Extras'].sum() if not df_reg.empty else 0.0:.2f} h")
+    m4.metric("🌙 Nocturnas Aprob. (Vista)", f"{aprobados['Horas Nocturnas (7pm-6am)'].sum() if not aprobados.empty else 0.0:.2f} h")
 
     st.subheader("✅ Bandeja de Validación Diaria")
-    st.caption("Cambia el estado en la columna **Validación** a *Aprobado* o *Rechazado* y guarda los cambios.")
+    st.caption(
+        "Cambia el estado en la columna **Validación** a *Aprobado* o *Rechazado* y pulsa guardar. "
+        "Al aprobar, la Prefactura quincenal se actualiza automáticamente."
+    )
+
+    df_editor_vista = df_reg.drop(columns=["_Mes"]).sort_values(by=["Fecha", "ID_Reg"], ascending=[False, False])
 
     ed_ver = st.session_state.get("ed_ver", 0)
     edit_reg = st.data_editor(
-        df_reg,
+        df_editor_vista,
         use_container_width=True,
         hide_index=True,
         column_config={
@@ -1346,7 +1427,7 @@ def render_vista_encargado_punto():
         key=f"editor_validacion_punto_{ed_ver}",
     )
 
-    if st.button("💾 Confirmar y Guardar Validaciones", type="primary"):
+    if st.button("💾 Confirmar Validaciones y Actualizar Prefactura", type="primary"):
         df_maestro_upd = normalizar_df_registros(st.session_state.registros_diarios.copy())
         for _, fila_ed in edit_reg.iterrows():
             mask = df_maestro_upd["ID_Reg"] == fila_ed["ID_Reg"]
@@ -1355,7 +1436,7 @@ def render_vista_encargado_punto():
 
         aviso = st.empty()
         aviso.markdown(
-            '<div class="login-loading-box">⏳ Guardando validaciones y actualizando tablero, por favor espere...</div>',
+            '<div class="login-loading-box">⏳ Guardando validaciones y actualizando Prefactura automáticamente, por favor espere...</div>',
             unsafe_allow_html=True,
         )
         res = reemplazar_hoja_nube(
@@ -1363,14 +1444,29 @@ def render_vista_encargado_punto():
             df_maestro_upd,
             usuario=st.session_state.auth["nombre"],
         )
-        aviso.empty()
         if res.get("ok"):
             st.session_state.registros_diarios = df_maestro_upd
-            st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
-            st.session_state.ultima_sincro = ahora_colombia().strftime("%I:%M:%S %p")
-            st.session_state["flash_msg"] = ("success", "✅ Validaciones guardadas y tablero actualizado en línea.")
-            st.rerun()
+            # Auto-consolidar Prefactura con los turnos aprobados
+            df_pref_auto = consolidar_desde_registros_aprobados()
+            res_pf = reemplazar_hoja_nube(
+                "Prefactura",
+                df_pref_auto,
+                usuario=st.session_state.auth["nombre"],
+            )
+            aviso.empty()
+            if res_pf.get("ok"):
+                st.session_state.prefactura_q1 = normalizar_df_prefactura(df_pref_auto)
+                st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
+                st.session_state.ultima_sincro = ahora_colombia().strftime("%I:%M:%S %p")
+                st.session_state["flash_msg"] = (
+                    "success",
+                    "✅ Validaciones guardadas y Prefactura actualizada automáticamente.",
+                )
+                st.rerun()
+            else:
+                st.warning(f"Validaciones guardadas, pero hubo un error al actualizar Prefactura: {res_pf.get('error')}")
         else:
+            aviso.empty()
             st.error(f"Error al guardar validaciones: {res.get('error')}")
 
 
@@ -1395,30 +1491,49 @@ def render_kpis_gerenciales():
 
 def render_tab_prefactura(modo_auditor=False):
     mostrar_aviso_pendiente()
-    df_pref = st.session_state.prefactura_q1
+    df_pref = st.session_state.prefactura_q1.copy()
 
-    col_f1, col_f2, col_f3 = st.columns([1.1, 1.1, 2.0])
+    if not df_pref.empty:
+        df_pref["_Mes"] = df_pref["Quincena"].apply(_etiqueta_mes_desde_quincena)
+
+    col_f1, col_f2, col_f3, col_f4, col_f5 = st.columns([1.15, 1.05, 1.0, 1.0, 1.55])
     with col_f1:
-        sedes_disp = sorted(df_pref["Sede"].unique().tolist()) if not df_pref.empty else []
-        filtro_sede = st.selectbox(
-            "Filtrar por Sede:",
-            ["Todas las sedes"] + sedes_disp,
-            key=f"f_sede_{modo_auditor}",
+        meses_pf = sorted(df_pref["_Mes"].unique().tolist(), reverse=True) if not df_pref.empty else []
+        filtro_mes = st.selectbox(
+            "📅 Mes:",
+            ["Todos los meses"] + meses_pf,
+            key=f"f_mes_pf_{modo_auditor}",
         )
     with col_f2:
+        df_temp_q = df_pref[df_pref["_Mes"] == filtro_mes] if (not df_pref.empty and filtro_mes != "Todos los meses") else df_pref
+        quincenas_disp = sorted(df_temp_q["Quincena"].unique().tolist(), reverse=True) if not df_temp_q.empty else []
+        filtro_quincena = st.selectbox(
+            "📆 Quincena:",
+            ["Todas"] + quincenas_disp,
+            key=f"f_q_pf_{modo_auditor}",
+        )
+    with col_f3:
+        sedes_disp = sorted(df_pref["Sede"].unique().tolist()) if not df_pref.empty else []
+        filtro_sede = st.selectbox(
+            "📍 Sede:",
+            ["Todas"] + sedes_disp,
+            key=f"f_sede_{modo_auditor}",
+        )
+    with col_f4:
         filtro_estado = st.selectbox(
-            "Filtrar por Estado:",
+            "🔍 Estado:",
             ["Todos", "Autorizado", "Ajustado", "Con Observación", "Pendiente"],
             key=f"f_est_{modo_auditor}",
         )
-    with col_f3:
+    with col_f5:
         if not modo_auditor:
-            if st.button("🔄 Consolidar desde Marcaciones Aprobadas y Guardar", use_container_width=True):
+            st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+            if st.button("🔄 Recalcular desde Aprobados", use_container_width=True):
                 df_nuevos = consolidar_desde_registros_aprobados()
                 if not df_nuevos.empty:
                     aviso = st.empty()
                     aviso.markdown(
-                        '<div class="login-loading-box">⏳ Consolidando y guardando prefactura, por favor espere...</div>',
+                        '<div class="login-loading-box">⏳ Recalculando y guardando prefactura, por favor espere...</div>',
                         unsafe_allow_html=True,
                     )
                     res = reemplazar_hoja_nube(
@@ -1439,14 +1554,20 @@ def render_tab_prefactura(modo_auditor=False):
                     st.warning("No hay registros diarios con estado 'Aprobado' para consolidar.")
 
     if df_pref.empty:
-        st.info("No hay líneas consolidadas en Prefactura todavía. Aprueba marcaciones diarias y consolida.")
+        st.info("No hay líneas consolidadas en Prefactura todavía. Aprueba marcaciones diarias en la pestaña 2.")
         return
 
     df_view = df_pref.copy()
-    if filtro_sede != "Todas las sedes":
+    if filtro_mes != "Todos los meses":
+        df_view = df_view[df_view["_Mes"] == filtro_mes]
+    if filtro_quincena != "Todas":
+        df_view = df_view[df_view["Quincena"] == filtro_quincena]
+    if filtro_sede != "Todas":
         df_view = df_view[df_view["Sede"] == filtro_sede]
     if filtro_estado != "Todos":
         df_view = df_view[df_view["Estado Auditoría"] == filtro_estado]
+
+    df_view_clean = df_view.drop(columns=["_Mes"])
 
     disabled_cols = [
         "Quincena", "Sede", "Cédula", "Mensajero", "Vehículo", "Vinculación",
@@ -1460,7 +1581,7 @@ def render_tab_prefactura(modo_auditor=False):
 
     ed_ver = st.session_state.get("ed_ver", 0)
     edited_df = st.data_editor(
-        df_view,
+        df_view_clean,
         use_container_width=True,
         hide_index=True,
         num_rows="fixed",
@@ -1514,10 +1635,10 @@ def render_tab_prefactura(modo_auditor=False):
 
     with c_dl:
         excel_bytes = generar_excel_prefactura(
-            st.session_state.prefactura_q1, st.session_state.registros_diarios
+            df_view_clean, st.session_state.registros_diarios
         )
         st.download_button(
-            label="📥 Descargar Excel Oficial (.xlsx)",
+            label="📥 Descargar Excel Filtrado (.xlsx)",
             data=excel_bytes,
             file_name=f"PREFACTURA_SERGEM_CANAVERAL_{hoy_colombia().strftime('%Y%m%d')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1526,21 +1647,39 @@ def render_tab_prefactura(modo_auditor=False):
         )
     with c_info:
         st.caption(
-            "Exporta **Prefactura_Quincenal** (con compensación de faltantes en extras) + "
-            "**Respaldo_Auditoria_Diaria** (incluye horas nocturnas para control interno)."
+            "Exporta la vista filtrada de **Prefactura_Quincenal** + **Respaldo_Auditoria_Diaria**."
         )
 
 
 def render_tab_estadisticas_dias():
     st.subheader("📊 Estadística Operativa por Día de la Semana y Control Interno")
     st.caption(
-        "Analiza la demanda operativa por día de la semana y el acumulado interno de horas nocturnas "
+        "Filtra por mes o sede para analizar la demanda operativa y el acumulado interno de horas nocturnas "
         "(7:00 p. m. a 6:00 a. m.) para nómina de SERGEM."
     )
 
     df_reg = normalizar_df_registros(st.session_state.registros_diarios.copy())
     if df_reg.empty:
         st.info("Aún no hay registros diarios suficientes para calcular estadísticas.")
+        return
+
+    df_reg["_Mes"] = df_reg["Fecha"].apply(_etiqueta_mes_desde_fecha)
+
+    ce1, ce2 = st.columns([1.2, 1.2])
+    with ce1:
+        meses_est = sorted(df_reg["_Mes"].unique().tolist(), reverse=True)
+        filtro_mes_est = st.selectbox("📅 Filtrar por Mes:", ["Todos los meses"] + meses_est, key="f_mes_est")
+    with ce2:
+        sedes_est = sorted(df_reg["Sede"].unique().tolist())
+        filtro_sede_est = st.selectbox("📍 Filtrar por Sede:", ["Todas las sedes"] + sedes_est, key="f_sede_est")
+
+    if filtro_mes_est != "Todos los meses":
+        df_reg = df_reg[df_reg["_Mes"] == filtro_mes_est]
+    if filtro_sede_est != "Todas las sedes":
+        df_reg = df_reg[df_reg["Sede"] == filtro_sede_est]
+
+    if df_reg.empty:
+        st.warning("No hay registros para el mes/sede seleccionados.")
         return
 
     resumen_dias = (
@@ -1569,7 +1708,7 @@ def render_tab_estadisticas_dias():
     aprob = df_reg[df_reg["Validación"] == "Aprobado"]
     if not aprob.empty:
         resumen_nomina = (
-            aprob.groupby(["Cédula", "Mensajero", "Sede", "Vinculación" if "Vinculación" in aprob.columns else "Vehículo"], as_index=False)
+            aprob.groupby(["Cédula", "Mensajero", "Sede", "Vehículo"], as_index=False)
             .agg(
                 Dias_Aprobados=("ID_Reg", "count"),
                 Horas_Netas_Totales=("Horas Netas", "sum"),
@@ -1580,6 +1719,8 @@ def render_tab_estadisticas_dias():
         )
         resumen_nomina["Extras_Netas_A_Pagar"] = resumen_nomina["Balance_Extras"].apply(lambda x: round(max(0.0, x), 2))
         st.dataframe(resumen_nomina, use_container_width=True, hide_index=True)
+    else:
+        st.info("No hay turnos aprobados en este periodo para mostrar resumen de nómina.")
 
 
 def render_tab_personal():
@@ -1692,7 +1833,28 @@ def render_tab_personal():
                             st.error(f"Error al actualizar retiro: {res.get('error')}")
 
     st.markdown("**Base Maestra de Mensajeros:**")
-    st.dataframe(st.session_state.personal, use_container_width=True, hide_index=True)
+    fp1, fp2, fp3 = st.columns([1.2, 1.2, 1.6])
+    df_pers_view = st.session_state.personal.copy()
+    with fp1:
+        sedes_p = sorted(df_pers_view["Sede"].unique().tolist()) if not df_pers_view.empty else []
+        f_sede_p = st.selectbox("📍 Filtrar Sede:", ["Todas"] + sedes_p, key="f_sede_pers")
+    with fp2:
+        f_est_p = st.selectbox("📋 Filtrar Estado:", ["Todos", "Activo", "Liquidado / Retirado"], key="f_est_pers")
+    with fp3:
+        f_busq_p = st.text_input("🔎 Buscar por Nombre o Cédula:", placeholder="Ej. Mauricio o 1061...", key="f_busq_pers").strip().lower()
+
+    if not df_pers_view.empty:
+        if f_sede_p != "Todas":
+            df_pers_view = df_pers_view[df_pers_view["Sede"] == f_sede_p]
+        if f_est_p != "Todos":
+            df_pers_view = df_pers_view[df_pers_view["Estado"] == f_est_p]
+        if f_busq_p:
+            df_pers_view = df_pers_view[
+                df_pers_view["Nombre Completo"].str.lower().str.contains(f_busq_p, na=False)
+                | df_pers_view["Cédula"].str.lower().str.contains(f_busq_p, na=False)
+            ]
+
+    st.dataframe(df_pers_view, use_container_width=True, hide_index=True)
 
     st.divider()
     st.subheader("🔑 Usuarios Administrativos, Encargados de Punto y Auditoría")
@@ -1879,15 +2041,20 @@ def render_tab_digitacion_rapida():
                     fila,
                     usuario=st.session_state.auth["nombre"],
                 )
-                aviso.empty()
                 if res.get("ok"):
                     sincronizar_todo_desde_nube(mostrar_toast=False)
+                    if est_adm == "Aprobado":
+                        df_pref_auto = consolidar_desde_registros_aprobados()
+                        reemplazar_hoja_nube("Prefactura", df_pref_auto, usuario=st.session_state.auth["nombre"])
+                        st.session_state.prefactura_q1 = normalizar_df_prefactura(df_pref_auto)
+                    aviso.empty()
                     st.session_state["flash_msg"] = (
                         "success",
                         f"✅ Turno de {persona['Nombre Completo']} ({f_str}) guardado y tablero actualizado.",
                     )
                     st.rerun()
                 else:
+                    aviso.empty()
                     st.error(f"Error al guardar: {res.get('error')}")
 
 
@@ -1904,10 +2071,10 @@ else:
         st.success(f"👤 **{st.session_state.auth['nombre']}**")
 
         c_sb1, c_sb2 = st.columns(2)
-        if c_sb1.button("🔄 Sincronizar", use_container_width=True):
+        if c_sb1.button("🔄 Sincronizar", use_container_width=True, key="sb_sync"):
             sincronizar_todo_desde_nube(mostrar_toast=True)
             st.rerun()
-        if c_sb2.button("🚪 Salir", use_container_width=True):
+        if c_sb2.button("🚪 Salir", use_container_width=True, key="sb_salir"):
             st.session_state.auth = {
                 "autenticado": False,
                 "rol": None,
@@ -1937,12 +2104,12 @@ else:
         render_vista_trabajador()
 
     elif rol_actual == "encargado_punto":
-        render_vista_encargado_punto()
+        render_vista_encargado_punto(mostrar_cintillo_superior=True)
 
     elif rol_actual == "admin_sergem":
-        st.markdown(
-            '<div class="role-strip">🔐 <b>Panel Administración SERGEM</b> — Control total de prefacturación, validación de turnos, digitación rápida, personal, usuarios y tarifas.</div>',
-            unsafe_allow_html=True,
+        render_barra_usuario_y_acciones(
+            f'🔐 <b>Panel Administración SERGEM ({st.session_state.auth["nombre"]})</b> — Control total de prefacturación, validación de turnos, digitación rápida, personal y tarifas.',
+            key_prefix="admin_sergem",
         )
         render_kpis_gerenciales()
         st.write("")
@@ -1959,7 +2126,7 @@ else:
         with t1:
             render_tab_prefactura(modo_auditor=False)
         with t2:
-            render_vista_encargado_punto()
+            render_vista_encargado_punto(mostrar_cintillo_superior=False)
         with t3:
             render_tab_digitacion_rapida()
         with t4:
@@ -1970,9 +2137,9 @@ else:
             render_tab_tarifas()
 
     elif rol_actual == "auditor_canaveral":
-        st.markdown(
-            '<div class="role-strip">👨‍💼 <b>Auditoría Cañaveral (Sr. Fabián)</b> — Revisión quincenal, glosas en columnas paralelas, respaldo de marcaciones y descarga oficial.</div>',
-            unsafe_allow_html=True,
+        render_barra_usuario_y_acciones(
+            f'👨‍💼 <b>Auditoría Cañaveral ({st.session_state.auth["nombre"]})</b> — Revisión quincenal, glosas en columnas paralelas y descarga oficial.',
+            key_prefix="aud_canaveral",
         )
         render_kpis_gerenciales()
         st.write("")
@@ -1986,4 +2153,25 @@ else:
             render_tab_prefactura(modo_auditor=True)
         with ta2:
             st.subheader("📋 Bitácora Horaria Auditada")
-            st.dataframe(st.session_state.registros_diarios, use_container_width=True, hide_index=True)
+            df_bit = normalizar_df_registros(st.session_state.registros_diarios.copy())
+            if not df_bit.empty:
+                df_bit["_Mes"] = df_bit["Fecha"].apply(_etiqueta_mes_desde_fecha)
+                fb1, fb2, fb3 = st.columns([1.2, 1.2, 1.5])
+                with fb1:
+                    f_mes_b = st.selectbox("📅 Mes:", ["Todos los meses"] + sorted(df_bit["_Mes"].unique().tolist(), reverse=True), key="f_mes_bit")
+                with fb2:
+                    f_sede_b = st.selectbox("📍 Sede:", ["Todas"] + sorted(df_bit["Sede"].unique().tolist()), key="f_sede_bit")
+                with fb3:
+                    f_busq_b = st.text_input("🔎 Buscar Mensajero / Cédula:", key="f_busq_bit").strip().lower()
+
+                if f_mes_b != "Todos los meses":
+                    df_bit = df_bit[df_bit["_Mes"] == f_mes_b]
+                if f_sede_b != "Todas":
+                    df_bit = df_bit[df_bit["Sede"] == f_sede_b]
+                if f_busq_b:
+                    df_bit = df_bit[
+                        df_bit["Mensajero"].str.lower().str.contains(f_busq_b, na=False)
+                        | df_bit["Cédula"].str.lower().str.contains(f_busq_b, na=False)
+                    ]
+                df_bit = df_bit.drop(columns=["_Mes"]).sort_values(by="Fecha", ascending=False)
+            st.dataframe(df_bit, use_container_width=True, hide_index=True)
