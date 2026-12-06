@@ -13,7 +13,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.10_sesion_persistente_y_antiduplicados"
+SCHEMA_VERSION = "v3.12_tarifas_reales_2026"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -82,6 +82,7 @@ COLS_PERSONAL = [
 COLS_TARIFAS = [
     "Sede", "Vehículo", "Tarifa Día ($)", "Valor Hora Extra ($)",
     "Tarifa Fija Dom/Fest ($)", "Valor Hora Recargo Dom/Fest ($)",
+    "Valor Hora Base ($)", "Observación_Prefactura",
 ]
 COLS_REGISTROS = [
     "ID_Reg", "Fecha", "Día", "Día Semana", "Tipo Día", "Sede",
@@ -101,16 +102,8 @@ COLS_USUARIOS_ADMIN = [
 ]
 
 DATOS_RESPALDO_TARIFAS = [
-    {"Sede": "Cali Norte", "Vehículo": "Moto", "Tarifa Día ($)": 138000, "Valor Hora Extra ($)": 11500, "Tarifa Fija Dom/Fest ($)": 165000, "Valor Hora Recargo Dom/Fest ($)": 14500},
-    {"Sede": "Cali Norte", "Vehículo": "Camioneta", "Tarifa Día ($)": 255000, "Valor Hora Extra ($)": 19200, "Tarifa Fija Dom/Fest ($)": 298000, "Valor Hora Recargo Dom/Fest ($)": 24000},
-    {"Sede": "Cali Sur", "Vehículo": "Moto", "Tarifa Día ($)": 138000, "Valor Hora Extra ($)": 11500, "Tarifa Fija Dom/Fest ($)": 165000, "Valor Hora Recargo Dom/Fest ($)": 14500},
-    {"Sede": "Cali Sur", "Vehículo": "Chopper", "Tarifa Día ($)": 172000, "Valor Hora Extra ($)": 14200, "Tarifa Fija Dom/Fest ($)": 205000, "Valor Hora Recargo Dom/Fest ($)": 17800},
-    {"Sede": "Yumbo", "Vehículo": "Camioneta", "Tarifa Día ($)": 268000, "Valor Hora Extra ($)": 20100, "Tarifa Fija Dom/Fest ($)": 312000, "Valor Hora Recargo Dom/Fest ($)": 25200},
-    {"Sede": "Yumbo", "Vehículo": "Moto", "Tarifa Día ($)": 144000, "Valor Hora Extra ($)": 12000, "Tarifa Fija Dom/Fest ($)": 172000, "Valor Hora Recargo Dom/Fest ($)": 15000},
-    {"Sede": "Palmira", "Vehículo": "Chopper", "Tarifa Día ($)": 179000, "Valor Hora Extra ($)": 14800, "Tarifa Fija Dom/Fest ($)": 214000, "Valor Hora Recargo Dom/Fest ($)": 18500},
-    {"Sede": "Jamundí", "Vehículo": "Moto", "Tarifa Día ($)": 146000, "Valor Hora Extra ($)": 12200, "Tarifa Fija Dom/Fest ($)": 175000, "Valor Hora Recargo Dom/Fest ($)": 15300},
-    {"Sede": "Tuluá", "Vehículo": "Camioneta", "Tarifa Día ($)": 282000, "Valor Hora Extra ($)": 21400, "Tarifa Fija Dom/Fest ($)": 330000, "Valor Hora Recargo Dom/Fest ($)": 26800},
-    {"Sede": "Buga", "Vehículo": "Moto", "Tarifa Día ($)": 149000, "Valor Hora Extra ($)": 12500, "Tarifa Fija Dom/Fest ($)": 178000, "Valor Hora Recargo Dom/Fest ($)": 15600},
+    {"Sede": "Buenos Aires", "Vehículo": "Moto", "Tarifa Día ($)": 173000.0, "Valor Hora Extra ($)": 25800.0, "Tarifa Fija Dom/Fest ($)": 0.0, "Valor Hora Recargo Dom/Fest ($)": 28900.0, "Valor Hora Base ($)": 0.0, "Observación_Prefactura": "Acuerdo vigente Cali"},
+    {"Sede": "Buenos Aires", "Vehículo": "Van", "Tarifa Día ($)": 250000.0, "Valor Hora Extra ($)": 35750.0, "Tarifa Fija Dom/Fest ($)": 0.0, "Valor Hora Recargo Dom/Fest ($)": 0.0, "Valor Hora Base ($)": 0.0, "Observación_Prefactura": "Vans Cali (Dom a Dom)"},
 ]
 
 DIAS_SEMANA_ES = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
@@ -543,13 +536,19 @@ def normalizar_df_personal(df: pd.DataFrame) -> pd.DataFrame:
 
 def normalizar_df_tarifas(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty:
-        return pd.DataFrame(DATOS_RESPALDO_TARIFAS)
+        return pd.DataFrame(DATOS_RESPALDO_TARIFAS, columns=COLS_TARIFAS)
     for col in COLS_TARIFAS:
         if col not in df.columns:
-            df[col] = 0
+            df[col] = "" if col in ("Sede", "Vehículo", "Observación_Prefactura") else 0.0
     df = df[COLS_TARIFAS].copy()
-    for col_num in COLS_TARIFAS[2:]:
-        df[col_num] = pd.to_numeric(df[col_num], errors="coerce").fillna(0).astype(int)
+    cols_num = [
+        "Tarifa Día ($)", "Valor Hora Extra ($)",
+        "Tarifa Fija Dom/Fest ($)", "Valor Hora Recargo Dom/Fest ($)",
+        "Valor Hora Base ($)",
+    ]
+    for col_num in cols_num:
+        df[col_num] = pd.to_numeric(df[col_num], errors="coerce").fillna(0.0).round(2)
+    df["Observación_Prefactura"] = df["Observación_Prefactura"].fillna("").astype(str).str.strip()
     return df
 
 
@@ -674,7 +673,7 @@ def sincronizar_todo_desde_nube(mostrar_toast: bool = False):
     if ok_t and not df_t.empty:
         st.session_state.tarifas = normalizar_df_tarifas(df_t)
     elif "tarifas" not in st.session_state:
-        st.session_state.tarifas = pd.DataFrame(DATOS_RESPALDO_TARIFAS)
+        st.session_state.tarifas = pd.DataFrame(DATOS_RESPALDO_TARIFAS, columns=COLS_TARIFAS)
 
     if ok_r:
         st.session_state.registros_diarios = normalizar_df_registros(df_r)
@@ -953,12 +952,22 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
             t_he = float(match_t.iloc[0]["Valor Hora Extra ($)"])
             t_df_dia = float(match_t.iloc[0]["Tarifa Fija Dom/Fest ($)"])
             t_df_hora = float(match_t.iloc[0]["Valor Hora Recargo Dom/Fest ($)"])
+            t_hora_base = float(match_t.iloc[0].get("Valor Hora Base ($)", 0.0))
         else:
-            t_dia, t_he, t_df_dia, t_df_hora = 140000.0, 12000.0, 170000.0, 15000.0
+            t_dia, t_he, t_df_dia, t_df_hora, t_hora_base = 173000.0, 25800.0, 0.0, 28900.0, 0.0
 
-        valor_total = int(
-            round((dias_ord * t_dia) + (dias_df * t_df_dia) + (he_total * t_he) + (horas_df * t_df_hora))
-        )
+        # Regla 1: Esquema especial 100% por hora (ej. Pollos Villa Colombia $33.000/h)
+        if t_dia == 0 and t_hora_base > 0:
+            horas_netas_total = round(grupo["Horas Netas"].sum(), 2)
+            valor_total = int(round(horas_netas_total * t_hora_base))
+        # Regla 2: Tarifa Domingo a Domingo sin recargo aparte (ej. Vans $250.000 / $291.000)
+        elif t_df_dia == 0 and t_df_hora == 0:
+            valor_total = int(round((cant_dias * t_dia) + (he_total * t_he)))
+        # Regla 3: Tarifa diaria ordinaria + recargo Dom/Fest por hora (ej. Moto, Shopper, Moto Carguero)
+        else:
+            valor_total = int(
+                round((dias_ord * t_dia) + (dias_df * t_df_dia) + (he_total * t_he) + (horas_df * t_df_hora))
+            )
 
         obs_fabian = ""
         if balance_he < 0:
@@ -1213,7 +1222,7 @@ def render_login():
 
 
 # ==============================================================================
-# 7. MÓDULO TRABAJADOR: MARCACIÓN CON CONFIRMACIÓN Y BLOQUEO ANTI-DUPLICADOS
+# 7. MÓDULO TRABAJADOR: MARCACIÓN CON SEDE/VEHÍCULO POR TURNO Y ANTI-DUPLICADOS
 # ==============================================================================
 @st.dialog("Confirmar Envío de Turno")
 def dialogo_confirmar_turno(registro_pendiente: dict):
@@ -1227,6 +1236,7 @@ def dialogo_confirmar_turno(registro_pendiente: dict):
         f"""
         Verifica los datos antes de guardar en el sistema oficial:
         - **Colaborador:** {registro_pendiente['Mensajero']}
+        - **Sede Cañaveral:** **{registro_pendiente['Sede']}** | **Vehículo:** **{registro_pendiente['Vehículo']}**
         - **Fecha:** {registro_pendiente['Fecha']} ({registro_pendiente['Día Semana']} — {registro_pendiente['Tipo Día']})
         - **Ingreso / Salida Almuerzo:** `{registro_pendiente['Ingreso']}` a `{registro_pendiente['Salida Almuerzo']}`
         - **Regreso Almuerzo / Salida Turno:** `{registro_pendiente['Regreso Almuerzo']}` a `{registro_pendiente['Salida Turno']}`
@@ -1277,8 +1287,7 @@ def render_vista_trabajador():
 
     render_barra_usuario_y_acciones(
         f'👷 <b>Bienvenido, {info_usr["Nombre Completo"]}</b> | '
-        f'📍 Sede: <b>{info_usr["Sede"]}</b> | 🚚 Vehículo: <b>{info_usr["Vehículo"]}</b> | '
-        f'📋 {info_usr["Vinculación"]}',
+        f'📍 Base: <b>{info_usr["Sede"]}</b> | 📋 {info_usr["Vinculación"]}',
         key_prefix="trab",
     )
 
@@ -1287,14 +1296,24 @@ def render_vista_trabajador():
     with col_form:
         st.subheader("⏱️ Registrar Horario del Día")
         st.caption(
-            f"Digita las 4 horas reales de tu jornada. El sistema descuenta tu tiempo exacto de almuerzo "
-            f"y calcula sobre la base de **{st.session_state.jornada_base:.1f} h productivas**."
+            f"Selecciona la sede de Cañaveral y el vehículo con el que trabajaste hoy. "
+            f"El sistema descuenta tu almuerzo real sobre la base de **{st.session_state.jornada_base:.1f} h productivas**."
         )
 
         fecha_hoy_co = hoy_colombia()
         fecha_op = st.date_input("Fecha del turno:", value=fecha_hoy_co, max_value=fecha_hoy_co)
         fecha_str = fecha_op.strftime("%Y-%m-%d")
         ya_registrado = existe_turno_duplicado(cedula_usr, fecha_str, consultar_nube_si_vacio=True)
+
+        sedes_canaveral = sorted(st.session_state.tarifas["Sede"].unique().tolist()) or ["Buenos Aires", "Calle 34", "Cra. 1"]
+        vehiculos_disp = sorted(st.session_state.tarifas["Vehículo"].unique().tolist()) or ["Moto", "Van", "Shopper", "Moto Carguero"]
+
+        idx_sede_def = sedes_canaveral.index(info_usr["Sede"]) if info_usr["Sede"] in sedes_canaveral else 0
+        idx_veh_def = vehiculos_disp.index(info_usr["Vehículo"]) if info_usr["Vehículo"] in vehiculos_disp else 0
+
+        cs1, cs2 = st.columns(2)
+        sede_turno = cs1.selectbox("📍 Sede Cañaveral atendida hoy:", sedes_canaveral, index=idx_sede_def)
+        vehiculo_turno = cs2.selectbox("🚚 Vehículo utilizado hoy:", vehiculos_disp, index=idx_veh_def)
 
         c1, c2 = st.columns(2)
         h_ing = c1.time_input("1. Hora de Ingreso:", value=time(7, 0))
@@ -1345,10 +1364,10 @@ def render_vista_trabajador():
                         "Día": fecha_op.day,
                         "Día Semana": calc["dia_semana"],
                         "Tipo Día": calc["tipo_dia"],
-                        "Sede": info_usr["Sede"],
+                        "Sede": sede_turno,
                         "Cédula": info_usr["Cédula"],
                         "Mensajero": info_usr["Nombre Completo"],
-                        "Vehículo": info_usr["Vehículo"],
+                        "Vehículo": vehiculo_turno,
                         "Ingreso": h_ing.strftime("%H:%M"),
                         "Salida Almuerzo": h_sal_alm.strftime("%H:%M"),
                         "Regreso Almuerzo": h_reg_alm.strftime("%H:%M"),
@@ -1377,9 +1396,10 @@ def render_vista_trabajador():
                 mis_regs = mis_regs[mis_regs["_Mes"] == mes_sel]
 
             cols_vista = [
-                "Fecha", "Día Semana", "Tipo Día", "Ingreso", "Salida Almuerzo",
-                "Regreso Almuerzo", "Salida Turno", "Horas Netas", "Horas Extras",
-                "Horas Nocturnas (7pm-6am)", "Validación", "Observación / Soporte",
+                "Fecha", "Sede", "Vehículo", "Día Semana", "Tipo Día", "Ingreso",
+                "Salida Almuerzo", "Regreso Almuerzo", "Salida Turno",
+                "Horas Netas", "Horas Extras", "Horas Nocturnas (7pm-6am)",
+                "Validación", "Observación / Soporte",
             ]
             st.dataframe(
                 mis_regs[cols_vista].sort_values(by="Fecha", ascending=False),
@@ -1808,7 +1828,8 @@ def render_tab_personal():
     )
 
     col_alta, col_retiro = st.columns(2)
-    sedes_opciones = sorted(st.session_state.tarifas["Sede"].unique().tolist()) or ["Cali Norte", "Cali Sur", "Yumbo"]
+    sedes_opciones = sorted(st.session_state.tarifas["Sede"].unique().tolist()) or ["Buenos Aires", "Calle 34", "Cra. 1"]
+    vehiculos_opciones = sorted(st.session_state.tarifas["Vehículo"].unique().tolist()) or ["Moto", "Van", "Shopper", "Moto Carguero"]
     fecha_hoy_co = hoy_colombia()
 
     with col_alta:
@@ -1819,7 +1840,7 @@ def render_tab_personal():
                 nombre_in = c2.text_input("Nombre Completo:", placeholder="Ej. Juan Camilo Torres")
                 c3, c4 = st.columns(2)
                 sede_in = c3.selectbox("Sede:", sedes_opciones)
-                veh_in = c4.selectbox("Vehículo:", ["Moto", "Camioneta", "Chopper"])
+                veh_in = c4.selectbox("Vehículo:", vehiculos_opciones)
                 c5, c6, c7 = st.columns(3)
                 vinc_in = c5.selectbox("Modalidad:", ["Fijo / Planta", "Prestación de Servicios"])
                 pin_in = c6.text_input("PIN Celular (4 dígitos):", placeholder="Ej. 5222")
@@ -1833,7 +1854,7 @@ def render_tab_personal():
                             st.error("Ya existe un colaborador con esa cédula en la base maestra.")
                         else:
                             pin_final = pin_in.strip().zfill(4) if pin_in.strip() else ced_limpia[-4:]
-                            nuevo_id = f"SG-{101 + len(df_actual)}"
+                            nuevo_id = f"SG-{len(df_actual) + 1:03d}"
                             nueva_fila = {
                                 "ID": nuevo_id,
                                 "Cédula": ced_limpia,
@@ -2002,9 +2023,8 @@ def render_tab_tarifas():
         )
     with c_j2:
         st.caption(
-            "Regla vigente: **7.0 horas productivas diarias** (descontando el almuerzo real). "
-            "En días ordinarios, el tiempo faltante (<7h) se resta al final del total de horas extras. "
-            "En domingos y festivos no se descuenta tiempo faltante."
+            "Soporta 3 esquemas automáticos: **(1)** Tarifa diaria + recargo Dom/Fest por hora (Moto, Shopper, Moto Carguero), "
+            "**(2)** Tarifa Domingo a Domingo sin recargo aparte (Vans), y **(3)** Esquema 100% por hora (Pollos Villa Colombia)."
         )
 
     ed_ver = st.session_state.get("ed_ver", 0)
@@ -2014,10 +2034,12 @@ def render_tab_tarifas():
         hide_index=True,
         num_rows="dynamic",
         column_config={
-            "Tarifa Día ($)": st.column_config.NumberColumn(format="$ %d"),
-            "Valor Hora Extra ($)": st.column_config.NumberColumn(format="$ %d"),
-            "Tarifa Fija Dom/Fest ($)": st.column_config.NumberColumn(format="$ %d"),
-            "Valor Hora Recargo Dom/Fest ($)": st.column_config.NumberColumn(format="$ %d"),
+            "Tarifa Día ($)": st.column_config.NumberColumn(format="$ %.2f"),
+            "Valor Hora Extra ($)": st.column_config.NumberColumn(format="$ %.2f"),
+            "Tarifa Fija Dom/Fest ($)": st.column_config.NumberColumn(format="$ %.2f"),
+            "Valor Hora Recargo Dom/Fest ($)": st.column_config.NumberColumn(format="$ %.2f"),
+            "Valor Hora Base ($)": st.column_config.NumberColumn(format="$ %.2f"),
+            "Observación_Prefactura": st.column_config.TextColumn(width="large"),
         },
         key=f"editor_tarifas_admin_{ed_ver}",
     )
@@ -2062,9 +2084,15 @@ def render_tab_digitacion_rapida():
         f"{row['Nombre Completo']} ({row['Cédula']} - {row['Sede']})": row
         for _, row in df_p.iterrows()
     }
+    sedes_canaveral = sorted(st.session_state.tarifas["Sede"].unique().tolist()) or ["Buenos Aires", "Calle 34", "Cra. 1"]
+    vehiculos_disp = sorted(st.session_state.tarifas["Vehículo"].unique().tolist()) or ["Moto", "Van", "Shopper", "Moto Carguero"]
 
     with st.form("form_digitacion_admin", clear_on_submit=False):
         sel_label = st.selectbox("Selecciona el Mensajero:", list(opciones_pers.keys()))
+        cs1, cs2 = st.columns(2)
+        sede_adm = cs1.selectbox("📍 Sede Cañaveral:", sedes_canaveral)
+        veh_adm = cs2.selectbox("🚚 Vehículo:", vehiculos_disp)
+
         c1, c2, c3, c4, c5 = st.columns(5)
         f_turno = c1.date_input("Fecha:", value=hoy_colombia(), key="adm_f_turno")
         h_in = c2.time_input("Ingreso:", value=time(7, 0), key="adm_h_in")
@@ -2091,10 +2119,10 @@ def render_tab_digitacion_rapida():
                     "Día": f_turno.day,
                     "Día Semana": calc["dia_semana"],
                     "Tipo Día": calc["tipo_dia"],
-                    "Sede": persona["Sede"],
+                    "Sede": sede_adm,
                     "Cédula": persona["Cédula"],
                     "Mensajero": persona["Nombre Completo"],
-                    "Vehículo": persona["Vehículo"],
+                    "Vehículo": veh_adm,
                     "Ingreso": h_in.strftime("%H:%M"),
                     "Salida Almuerzo": h_sa.strftime("%H:%M"),
                     "Regreso Almuerzo": h_ra.strftime("%H:%M"),
