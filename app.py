@@ -13,7 +13,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.12_tarifas_reales_2026"
+SCHEMA_VERSION = "v3.13_recalculo_extras_7h_y_alertas"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -36,7 +36,6 @@ BASE_DIR = Path(__file__).resolve().parent
 
 
 def _resolver_archivo_branding(nombre_archivo: str) -> Path | None:
-    """Busca el archivo primero en la raíz del repositorio y luego en assets/."""
     candidatos = [
         BASE_DIR / nombre_archivo,
         BASE_DIR / "assets" / nombre_archivo,
@@ -48,7 +47,6 @@ def _resolver_archivo_branding(nombre_archivo: str) -> Path | None:
 
 
 def _imagen_a_data_uri(ruta: Path | None) -> str:
-    """Convierte una imagen local a Data URI Base64 para incrustarla en el banner HTML."""
     if ruta is None or not ruta.exists():
         return ""
     ext = ruta.suffix.lower().lstrip(".")
@@ -61,7 +59,6 @@ RUTA_ICO = _resolver_archivo_branding("sergem.ico")
 RUTA_LOGO_SERGEM = _resolver_archivo_branding("sergemLogo.png")
 RUTA_LOGO_CANAVERAL = _resolver_archivo_branding("cañaveralLogo.jpg")
 
-# Festivos oficiales en Colombia (2026)
 FESTIVOS_COLOMBIA = {
     "2026-01-01", "2026-01-12", "2026-03-23", "2026-04-02", "2026-04-03",
     "2026-05-01", "2026-05-18", "2026-06-08", "2026-06-15", "2026-06-29",
@@ -121,9 +118,6 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-    /* =========================================================================
-       OCULTAR SOLO ELEMENTOS SECUNDARIOS SIN ROMPER EL BOTÓN DE ABRIR SIDEBAR
-       ========================================================================= */
     #MainMenu {visibility: hidden !important; display: none !important;}
     footer {visibility: hidden !important; display: none !important;}
     [data-testid="stToolbar"],
@@ -171,9 +165,6 @@ st.markdown(
         fill: #FFFFFF !important;
     }
 
-    /* =========================================================================
-       ESTILOS CORPORATIVOS SERGEM & CAÑAVERAL
-       ========================================================================= */
     .stApp {
         background-color: #F4F7FA !important;
         color: #1A202C !important;
@@ -393,7 +384,7 @@ def render_encabezado_corporativo(mostrar_badges: bool = True):
             '<div>'
             '<span class="badge-pill">⏱️ Jornada 7h Productivas</span>'
             '<span class="badge-pill">⚖️ Compensación Quincenal</span>'
-            '<span class="badge-pill">🌙 Control Nocturno 7pm</span>'
+            '<span class="badge-pill">🌙 Control Nocturno Interno</span>'
             '<span class="badge-pill">📅 Festivos CO</span>'
             '</div>'
         )
@@ -418,7 +409,6 @@ def render_encabezado_corporativo(mostrar_badges: bool = True):
 
 
 def guardar_sesion_url(auth_dict: dict):
-    """Guarda un identificador de sesión en la URL para sobrevivir recargas del navegador móvil."""
     try:
         if auth_dict.get("autenticado"):
             rol = auth_dict.get("rol", "")
@@ -700,7 +690,6 @@ def sincronizar_todo_desde_nube(mostrar_toast: bool = False):
 
 
 def restaurar_sesion_desde_url():
-    """Restaura la sesión si existe ?sid=rol:identificador en la URL tras recargar."""
     if st.session_state.auth.get("autenticado"):
         return
     try:
@@ -915,6 +904,14 @@ def generar_siguiente_id_registro() -> str:
 
 
 def consolidar_desde_registros_aprobados() -> pd.DataFrame:
+    """
+    Consolida turnos Aprobados para cobro a Cañaveral:
+    - Recalcula automáticamente Horas Extras desde Horas Netas (base 7.0 h) para proteger contra
+      archivos importados con HE=0.
+    - En días ordinarios: compensa faltantes (<7h) contra extras (>7h).
+    - En domingos/festivos: no descuenta faltantes.
+    - Horas Nocturnas NO se cobran al cliente (son únicamente para control interno de nómina).
+    """
     df_reg = st.session_state.registros_diarios
     if df_reg.empty:
         return pd.DataFrame(columns=COLS_PREFACTURA)
@@ -923,7 +920,17 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
     if aprobados.empty:
         return pd.DataFrame(columns=COLS_PREFACTURA)
 
+    jornada_base = float(st.session_state.get("jornada_base", 7.0))
+
+    def _he_recalculada(row):
+        h_net = float(row["Horas Netas"])
+        if str(row["Tipo Día"]).strip() == "Domingo / Festivo":
+            return round(max(0.0, h_net - jornada_base), 2)
+        return round(h_net - jornada_base, 2)
+
+    aprobados["HE_Recalc"] = aprobados.apply(_he_recalculada, axis=1)
     aprobados["Quincena"] = aprobados["Fecha"].apply(obtener_quincena_label)
+
     df_tarifas = st.session_state.tarifas
     df_pers = st.session_state.personal
     df_prev_pref = st.session_state.prefactura_q1
@@ -936,7 +943,7 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
         dias_str = ",".join(str(d) for d in dias_unicos)
         cant_dias = len(dias_unicos)
 
-        balance_he = round(grupo["Horas Extras"].sum(), 2)
+        balance_he = round(grupo["HE_Recalc"].sum(), 2)
         he_total = max(0.0, balance_he)
 
         dias_df = len(grupo[grupo["Tipo Día"] == "Domingo / Festivo"])
@@ -963,7 +970,7 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
         # Regla 2: Tarifa Domingo a Domingo sin recargo aparte (ej. Vans $250.000 / $291.000)
         elif t_df_dia == 0 and t_df_hora == 0:
             valor_total = int(round((cant_dias * t_dia) + (he_total * t_he)))
-        # Regla 3: Tarifa diaria ordinaria + recargo Dom/Fest por hora (ej. Moto, Shopper, Moto Carguero)
+        # Regla 3: Tarifa diaria ordinaria + recargo Dom/Fest por hora (Moto, Shopper, Moto Carguero)
         else:
             valor_total = int(
                 round((dias_ord * t_dia) + (dias_df * t_df_dia) + (he_total * t_he) + (horas_df * t_df_hora))
@@ -973,7 +980,7 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
         if balance_he < 0:
             resp_sergem = f"Liquidado (faltante ordinario de {abs(balance_he):.2f}h compensado contra extras)."
         else:
-            resp_sergem = "Liquidado automáticamente desde marcaciones aprobadas (base 7h)."
+            resp_sergem = f"Liquidado automáticamente desde marcaciones aprobadas (base {jornada_base:.1f}h)."
         est_aud = "Pendiente"
 
         if not df_prev_pref.empty:
@@ -1011,11 +1018,15 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
 # ==============================================================================
 # 5. GENERADOR DE EXCEL OFICIAL (FORMATO EXACTO CAÑAVERAL)
 # ==============================================================================
-def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFrame) -> bytes:
+def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFrame, ocultar_nocturnas: bool = False) -> bytes:
     output = io.BytesIO()
+    df_diario_exp = df_diario.copy()
+    if ocultar_nocturnas and "Horas Nocturnas (7pm-6am)" in df_diario_exp.columns:
+        df_diario_exp = df_diario_exp.drop(columns=["Horas Nocturnas (7pm-6am)"])
+
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         df_prefactura.to_excel(writer, index=False, sheet_name="Prefactura_Quincenal", startrow=3)
-        df_diario.to_excel(writer, index=False, sheet_name="Respaldo_Auditoria_Diaria", startrow=2)
+        df_diario_exp.to_excel(writer, index=False, sheet_name="Respaldo_Auditoria_Diaria", startrow=2)
 
         wb = writer.book
         ws = wb["Prefactura_Quincenal"]
@@ -1241,7 +1252,7 @@ def dialogo_confirmar_turno(registro_pendiente: dict):
         - **Ingreso / Salida Almuerzo:** `{registro_pendiente['Ingreso']}` a `{registro_pendiente['Salida Almuerzo']}`
         - **Regreso Almuerzo / Salida Turno:** `{registro_pendiente['Regreso Almuerzo']}` a `{registro_pendiente['Salida Turno']}`
         - **Horas Netas Productivas:** **{registro_pendiente['Horas Netas']:.2f} h** | **Balance Extra/Faltante:** **{etiqueta_he}**
-        - **Horas Nocturnas (7pm–6am):** **{registro_pendiente['Horas Nocturnas (7pm-6am)']:.2f} h**
+        - **Horas Nocturnas (control nómina SERGEM):** **{registro_pendiente['Horas Nocturnas (7pm-6am)']:.2f} h**
         - **Observación:** {registro_pendiente['Observación / Soporte']}
         """
     )
@@ -1338,7 +1349,7 @@ def render_vista_trabajador():
         st.info(
             f"📅 **{calc['dia_semana']} ({calc['tipo_dia']})** — Almuerzo descontado: **{calc['min_almuerzo']} min**  \n"
             f"⏱️ Horas netas productivas: **{calc['horas_netas']:.2f} h** | {detalle_extra}  \n"
-            f"🌙 Franja nocturna (7:00 p.m. – 6:00 a.m.): **{calc['horas_nocturnas']:.2f} h**"
+            f"🌙 Franja nocturna (control interno nómina): **{calc['horas_nocturnas']:.2f} h**"
         )
 
         obs_txt = st.text_input(
@@ -1454,7 +1465,7 @@ def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
     with cf3:
         filtro_val = st.selectbox(
             "✅ Estado Validación:",
-            ["Todos", "Pendiente Aprobación", "Aprobado", "Rechazado"],
+            ["Todos", "Pendiente / Por Aprobar", "Aprobado", "Rechazado"],
             key="f_val_marc",
         )
     with cf4:
@@ -1469,7 +1480,9 @@ def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
         df_reg = df_reg[df_reg["_Mes"] == filtro_mes]
     if filtro_sede != "Todas las sedes":
         df_reg = df_reg[df_reg["Sede"] == filtro_sede]
-    if filtro_val != "Todos":
+    if filtro_val == "Pendiente / Por Aprobar":
+        df_reg = df_reg[df_reg["Validación"].isin(["Pendiente", "Pendiente Aprobación"])]
+    elif filtro_val != "Todos":
         df_reg = df_reg[df_reg["Validación"] == filtro_val]
     if filtro_buscar:
         df_reg = df_reg[
@@ -1477,21 +1490,22 @@ def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
             | df_reg["Cédula"].str.lower().str.contains(filtro_buscar, na=False)
         ]
 
-    pendientes = df_reg[df_reg["Validación"] == "Pendiente Aprobación"]
+    pendientes = df_reg[df_reg["Validación"].isin(["Pendiente", "Pendiente Aprobación"])]
     aprobados = df_reg[df_reg["Validación"] == "Aprobado"]
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("⏳ Pendientes (Vista)", f"{len(pendientes)} registros")
     m2.metric("✅ Aprobados (Vista)", f"{len(aprobados)} registros")
     m3.metric("⚡ Balance Extras (Vista)", f"{df_reg['Horas Extras'].sum() if not df_reg.empty else 0.0:.2f} h")
-    m4.metric("🌙 Nocturnas Aprob. (Vista)", f"{aprobados['Horas Nocturnas (7pm-6am)'].sum() if not aprobados.empty else 0.0:.2f} h")
+    m4.metric("🌙 Nocturnas Aprob. (Nómina)", f"{aprobados['Horas Nocturnas (7pm-6am)'].sum() if not aprobados.empty else 0.0:.2f} h")
 
     st.subheader("✅ Bandeja de Validación Diaria")
     st.caption(
-        "Cambia el estado en la columna **Validación** a *Aprobado* o *Rechazado* y pulsa guardar. "
-        "Al aprobar, la Prefactura quincenal se actualiza automáticamente."
+        "Puedes corregir el **Vehículo** si venía sin definir y cambiar **Validación** a *Aprobado* o *Rechazado*. "
+        "Al guardar, la Prefactura quincenal se recalcula automáticamente."
     )
 
+    vehiculos_opts = sorted(st.session_state.tarifas["Vehículo"].unique().tolist()) or ["Moto", "Van", "Shopper", "Moto Carguero"]
     df_editor_vista = df_reg.drop(columns=["_Mes"]).sort_values(by=["Fecha", "ID_Reg"], ascending=[False, False])
 
     ed_ver = st.session_state.get("ed_ver", 0)
@@ -1500,9 +1514,14 @@ def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
         use_container_width=True,
         hide_index=True,
         column_config={
+            "Vehículo": st.column_config.SelectboxColumn(
+                "Vehículo",
+                options=vehiculos_opts + ["Sin definir (No en Prefactura)"],
+                required=True,
+            ),
             "Validación": st.column_config.SelectboxColumn(
                 "Validación",
-                options=["Pendiente Aprobación", "Aprobado", "Rechazado"],
+                options=["Pendiente Aprobación", "Pendiente", "Aprobado", "Rechazado"],
                 required=True,
             ),
             "Horas Netas": st.column_config.NumberColumn(format="%.2f"),
@@ -1512,7 +1531,7 @@ def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
         },
         disabled=[
             "ID_Reg", "Fecha", "Día", "Día Semana", "Tipo Día", "Sede", "Cédula",
-            "Mensajero", "Vehículo", "Ingreso", "Salida Almuerzo", "Regreso Almuerzo",
+            "Mensajero", "Ingreso", "Salida Almuerzo", "Regreso Almuerzo",
             "Salida Turno", "Horas Netas", "Horas Extras", "Horas Dom/Fest",
             "Horas Nocturnas (7pm-6am)", "Registrado_En",
         ],
@@ -1528,6 +1547,7 @@ def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
                 & (df_maestro_upd["Fecha"] == fila_ed["Fecha"])
                 & (df_maestro_upd["Ingreso"] == fila_ed["Ingreso"])
             )
+            df_maestro_upd.loc[mask, "Vehículo"] = fila_ed["Vehículo"]
             df_maestro_upd.loc[mask, "Validación"] = fila_ed["Validación"]
             df_maestro_upd.loc[mask, "Observación / Soporte"] = fila_ed["Observación / Soporte"]
 
@@ -1587,6 +1607,20 @@ def render_kpis_gerenciales():
 
 def render_tab_prefactura(modo_auditor=False):
     mostrar_aviso_pendiente()
+
+    # Alerta visible para Administración SERGEM si hay turnos excluidos o sin vehículo
+    if not modo_auditor:
+        df_r = st.session_state.registros_diarios
+        if not df_r.empty:
+            pend_df = df_r[df_r["Validación"].isin(["Pendiente", "Pendiente Aprobación"])]
+            sin_veh = df_r[df_r["Vehículo"].astype(str).str.contains("Sin definir", case=False, na=False)]
+            if not pend_df.empty or not sin_veh.empty:
+                st.warning(
+                    f"⚠️ **Atención antes de cerrar corte:** Hay **{len(pend_df)} turnos pendientes de aprobación** "
+                    f"(y **{len(sin_veh)} con vehículo sin definir**) en la pestaña **2. Marcaciones Diarias** "
+                    "que actualmente NO están sumando en esta Prefactura."
+                )
+
     df_pref = st.session_state.prefactura_q1.copy()
 
     if not df_pref.empty:
@@ -1629,7 +1663,7 @@ def render_tab_prefactura(modo_auditor=False):
                 if not df_nuevos.empty:
                     aviso = st.empty()
                     aviso.markdown(
-                        '<div class="login-loading-box">⏳ Recalculando y guardando prefactura, por favor espere...</div>',
+                        '<div class="login-loading-box">⏳ Recalculando extras (base 7h) y guardando prefactura, por favor espere...</div>',
                         unsafe_allow_html=True,
                     )
                     res = reemplazar_hoja_nube(
@@ -1642,7 +1676,7 @@ def render_tab_prefactura(modo_auditor=False):
                         st.session_state.prefactura_q1 = normalizar_df_prefactura(df_nuevos.copy())
                         st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
                         st.session_state.ultima_sincro = ahora_colombia().strftime("%I:%M:%S %p")
-                        st.session_state["flash_msg"] = ("success", "✅ Prefactura recalculada y actualizada en línea.")
+                        st.session_state["flash_msg"] = ("success", "✅ Prefactura recalculada (base 7h) y actualizada en línea.")
                         st.rerun()
                     else:
                         st.error(f"Error al guardar Prefactura: {res.get('error')}")
@@ -1731,7 +1765,7 @@ def render_tab_prefactura(modo_auditor=False):
 
     with c_dl:
         excel_bytes = generar_excel_prefactura(
-            df_view_clean, st.session_state.registros_diarios
+            df_view_clean, st.session_state.registros_diarios, ocultar_nocturnas=modo_auditor
         )
         st.download_button(
             label="📥 Descargar Excel Filtrado (.xlsx)",
@@ -1743,7 +1777,7 @@ def render_tab_prefactura(modo_auditor=False):
         )
     with c_info:
         st.caption(
-            "Exporta la vista filtrada de **Prefactura_Quincenal** + **Respaldo_Auditoria_Diaria**."
+            "Exporta la vista filtrada de **Prefactura_Quincenal** (sin recargos nocturnos) + **Respaldo_Auditoria_Diaria**."
         )
 
 
@@ -1751,7 +1785,7 @@ def render_tab_estadisticas_dias():
     st.subheader("📊 Estadística Operativa por Día de la Semana y Control Interno")
     st.caption(
         "Filtra por mes o sede para analizar la demanda operativa y el acumulado interno de horas nocturnas "
-        "(7:00 p. m. a 6:00 a. m.) para nómina de SERGEM."
+        "(7:00 p. m. a 6:00 a. m.) exclusivo para nómina de SERGEM."
     )
 
     df_reg = normalizar_df_registros(st.session_state.registros_diarios.copy())
@@ -2189,7 +2223,7 @@ else:
         st.divider()
         st.info(
             "⏱️ **Reglas vigentes:** Jornada base de **7.0 h productivas**, compensación automática de "
-            "faltantes ordinarios contra extras, festivos sin descuento y control nocturno desde las **7:00 p.m.**"
+            "faltantes ordinarios contra extras, festivos sin descuento y control nocturno exclusivo para nómina interna."
         )
         st.caption("Desarrollado por **Gestión Logik**")
 
@@ -2251,6 +2285,8 @@ else:
         with ta2:
             st.subheader("📋 Bitácora Horaria Auditada")
             df_bit = normalizar_df_registros(st.session_state.registros_diarios.copy())
+            if "Horas Nocturnas (7pm-6am)" in df_bit.columns:
+                df_bit = df_bit.drop(columns=["Horas Nocturnas (7pm-6am)"])
             if not df_bit.empty:
                 df_bit["_Mes"] = df_bit["Fecha"].apply(_etiqueta_mes_desde_fecha)
                 fb1, fb2, fb3 = st.columns([1.2, 1.2, 1.5])
