@@ -13,7 +13,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.16_trazabilidad_novedades_y_por_hora"
+SCHEMA_VERSION = "v3.17_autorizacion_masiva_y_gestion_cruces"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -400,7 +400,7 @@ def render_encabezado_corporativo(mostrar_badges: bool = True):
         f'<div class="corp-logo-box">{html_logo_der}</div>'
         '</div>'
         '<div class="corp-sub-banner">'
-        '<p>Marcación diaria con almuerzo real, prefacturación comercial, alertas de novedades y módulo interno de nómina totalizada y al detalle.</p>'
+        '<p>Marcación diaria con almuerzo real, prefacturación comercial, alertas gestionables y módulo interno de nómina totalizada y al detalle.</p>'
         f'{badges_html}'
         '</div>'
         '</div>'
@@ -863,7 +863,6 @@ def calcular_jornada_automatica(
     tipo_dia = "Domingo / Festivo" if es_dom_fest else "Ordinario"
 
     if por_hora:
-        # Esquema 100% por hora (ej. Pollos Villa Colombia): nunca genera faltantes negativos ni extras sobre base 7h
         horas_extras = 0.0
         horas_recargo_df = horas_netas if es_dom_fest else 0.0
     elif es_dom_fest:
@@ -967,11 +966,21 @@ def generar_siguiente_id_registro() -> str:
 
 
 def detectar_cruces_horario(df_registros: pd.DataFrame) -> pd.DataFrame:
-    """Detecta si un mismo colaborador tiene 2 o más turnos el mismo día (ej. cubriendo dos sedes)."""
+    """
+    Detecta si un mismo colaborador tiene 2 o más turnos el mismo día sin resolver.
+    Excluye turnos ya marcados como 'Rechazado' o verificados con 'OK -' / 'VERIFICADO' en Observación.
+    """
     if df_registros.empty:
         return pd.DataFrame()
     activos = df_registros[df_registros["Validación"].astype(str).str.strip() != "Rechazado"].copy()
-    dups = activos[activos.duplicated(subset=["Fecha", "Cédula"], keep=False)].sort_values(
+    if activos.empty:
+        return pd.DataFrame()
+
+    ya_verificados = activos["Observación / Soporte"].astype(str).str.contains(
+        r"OK\s*-|VERIFICADO", case=False, regex=True, na=False
+    )
+    sin_resolver = activos[~ya_verificados].copy()
+    dups = sin_resolver[sin_resolver.duplicated(subset=["Fecha", "Cédula"], keep=False)].sort_values(
         by=["Cédula", "Fecha", "Ingreso"]
     )
     if dups.empty:
@@ -984,8 +993,7 @@ def detectar_cruces_horario(df_registros: pd.DataFrame) -> pd.DataFrame:
 def detectar_novedades_jornada_incompleta(df_registros: pd.DataFrame) -> pd.DataFrame:
     """
     Identifica turnos de días ordinarios con menos de 7.0 h productivas,
-    EXCLUYENDO servicios 100% por hora (como Pollos Villa Colombia) para mostrar
-    únicamente novedades reales de jornada incompleta.
+    EXCLUYENDO servicios 100% por hora (como Pollos Villa Colombia).
     """
     if df_registros.empty:
         return pd.DataFrame()
@@ -1011,12 +1019,6 @@ def detectar_novedades_jornada_incompleta(df_registros: pd.DataFrame) -> pd.Data
 
 
 def construir_tablas_nomina(df_registros: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """
-    Construye las 2 tablas de nómina interna SERGEM:
-    1) df_totalizado: desglose laboral por colaborador.
-    2) df_detalle: desglose turno por turno (día a día).
-    Excluye servicios 100% por hora de la penalización por faltante (<7h).
-    """
     jornada_base = float(st.session_state.get("jornada_base", 7.0))
     set_por_hora = obtener_set_esquemas_por_hora()
     df_aprob = df_registros[df_registros["Validación"] == "Aprobado"].copy()
@@ -1316,7 +1318,6 @@ def generar_excel_nomina_interna(
     df_incompletas: pd.DataFrame,
     periodo_label: str,
 ) -> bytes:
-    """Genera el Excel completo de Nómina SERGEM con Totalizada, Detalle Diario, Cruces y Jornadas Incompletas."""
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         df_totalizado.to_excel(writer, index=False, sheet_name="Nomina_Totalizada", startrow=3)
@@ -1802,7 +1803,6 @@ def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
     pendientes = df_reg[df_reg["Validación"].isin(["Pendiente", "Pendiente Aprobación"])]
     aprobados = df_reg[df_reg["Validación"] == "Aprobado"]
 
-    # Separar Extras Reales (>0) vs Faltantes Ordinarios Reales (<7h excluyendo esquemas por hora)
     he_reales = df_reg[df_reg["Horas Extras"] > 0]["Horas Extras"].sum() if not df_reg.empty else 0.0
     df_incomp_vista = detectar_novedades_jornada_incompleta(df_reg)
     faltantes_reales = df_incomp_vista["Faltante (h)"].sum() if not df_incomp_vista.empty else 0.0
@@ -1921,6 +1921,48 @@ def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
 # ==============================================================================
 # 9. MÓDULOS ADMINISTRACIÓN SERGEM Y AUDITORÍA CAÑAVERAL
 # ==============================================================================
+@st.dialog("Confirmar Autorización Masiva")
+def dialogo_autorizar_masivo(df_pend_auth: pd.DataFrame, usuario: str):
+    total_lineas = len(df_pend_auth)
+    monto_total = int(df_pend_auth["Valor Liquidado ($)"].sum())
+    sedes_afect = ", ".join(sorted(df_pend_auth["Sede"].astype(str).unique().tolist()))
+
+    st.markdown(
+        f"""
+        ¿Estás seguro de marcar como **Autorizado** todas las líneas pendientes de tu vista filtrada?
+
+        - **Líneas a autorizar:** **{total_lineas}**
+        - **Valor total a autorizar:** **${monto_total:,.0f}**
+        - **Sede(s) incluida(s):** {sedes_afect}
+
+        *(Si alguna línea específica tiene glosa, podrás cambiarla individualmente a "Con Observación" después).*
+        """
+    )
+    c1, c2 = st.columns(2)
+    if c1.button("✅ Sí, Autorizar Todo", type="primary", use_container_width=True, key="btn_conf_auth_masivo"):
+        aviso = st.empty()
+        aviso.markdown(
+            '<div class="login-loading-box">⏳ Autorizando movimientos en sitio, por favor espere...</div>',
+            unsafe_allow_html=True,
+        )
+        df_upd = df_pend_auth.copy()
+        df_upd["Estado Auditoría"] = "Autorizado"
+        res = upsert_prefactura_nube(df_upd, mode="audit_edit", usuario=usuario)
+        aviso.empty()
+        if res.get("ok"):
+            sincronizar_todo_desde_nube(mostrar_toast=False)
+            st.session_state["flash_msg"] = (
+                "success",
+                f"✅ Se autorizaron **{total_lineas} líneas** por un total de **${monto_total:,.0f}**.",
+            )
+            st.rerun()
+        else:
+            st.error(f"Error al autorizar masivamente: {res.get('error')}")
+
+    if c2.button("Cancelar", use_container_width=True, key="btn_cancel_auth_masivo"):
+        st.rerun()
+
+
 def render_kpis_gerenciales():
     df_tot = st.session_state.prefactura_q1
     total_pres = df_tot["Valor Liquidado ($)"].sum() if not df_tot.empty else 0
@@ -1953,8 +1995,8 @@ def render_tab_prefactura(modo_auditor=False):
                 )
             if not cruces.empty:
                 st.error(
-                    f"🚨 **Alerta de cruces de horario:** Se detectaron **{len(cruces) // 2} caso(s)** de colaboradores "
-                    f"con 2 turnos el mismo día en distintas sedes. Revísalos en **4. Nómina y Estadística** antes de facturar."
+                    f"🚨 **Alerta de cruces de horario sin resolver:** Se detectaron **{len(cruces) // 2} caso(s)** de colaboradores "
+                    f"con 2 turnos el mismo día. Puedes resolverlos o confirmarlos en **4. Nómina y Estadística**."
                 )
 
     df_pref = st.session_state.prefactura_q1.copy()
@@ -2061,7 +2103,9 @@ def render_tab_prefactura(modo_auditor=False):
         key=f"ed_pref_{modo_auditor}_{ed_ver}",
     )
 
-    c_save, c_dl, c_info = st.columns([1.2, 1.3, 2.0])
+    df_pend_auth = edited_df[edited_df["Estado Auditoría"] != "Autorizado"]
+
+    c_save, c_auth_all, c_dl = st.columns([1.15, 1.35, 1.3])
     with c_save:
         if st.button("💾 Guardar Glosas / Auditoría", type="primary", use_container_width=True, key=f"sv_pf_{modo_auditor}"):
             aviso = st.empty()
@@ -2078,6 +2122,17 @@ def render_tab_prefactura(modo_auditor=False):
             else:
                 st.error(f"Error al guardar: {res.get('error')}")
 
+    with c_auth_all:
+        if df_pend_auth.empty:
+            st.button("✅ Vista Ya Autorizada", use_container_width=True, disabled=True, key=f"btn_auth_all_dis_{modo_auditor}")
+        else:
+            if st.button(
+                f"✅ Autorizar Vista Actual ({len(df_pend_auth)})",
+                use_container_width=True,
+                key=f"btn_auth_all_{modo_auditor}",
+            ):
+                dialogo_autorizar_masivo(df_pend_auth, st.session_state.auth["nombre"])
+
     with c_dl:
         excel_bytes = generar_excel_prefactura(
             df_view_clean, st.session_state.registros_diarios, ocultar_nocturnas=modo_auditor
@@ -2090,17 +2145,19 @@ def render_tab_prefactura(modo_auditor=False):
             use_container_width=True,
             key=f"dl_{modo_auditor}",
         )
-    with c_info:
-        st.caption(
-            "Exporta la vista filtrada de **Prefactura_Quincenal** (sin recargos nocturnos) + **Respaldo_Auditoria_Diaria**."
-        )
+
+    st.caption(
+        "Tip: Usa **✅ Autorizar Vista Actual** para aprobar en bloque las líneas filtradas sin editar fila por fila. "
+        "El Excel exporta **Prefactura_Quincenal** (sin recargos nocturnos) + **Respaldo_Auditoria_Diaria**."
+    )
 
 
 def render_tab_estadisticas_dias():
+    mostrar_aviso_pendiente()
     st.subheader("💼 Módulo de Nómina Interna SERGEM (Totalizado + Al Detalle) y Estadística")
     st.caption(
         "Consulta y descarga la nómina **totalizada por colaborador** y **al detalle día por día**, "
-        "con trazabilidad explícita de cruces de horario y jornadas incompletas (<7h en días ordinarios)."
+        "y resuelve directamente alertas de cruces de horario antes de cerrar nómina o facturación."
     )
 
     df_reg = normalizar_df_registros(st.session_state.registros_diarios.copy())
@@ -2146,7 +2203,7 @@ def render_tab_estadisticas_dias():
 
     if not df_tot_nom.empty:
         kn1, kn2, kn3, kn4, kn5 = st.columns(5)
-        kn1.metric("👥 Colaboradores", f"{len(df_tot_nom)}")
+        kn1.metric("👥 Colaboradores (Operación)", f"{len(df_tot_nom)}")
         kn2.metric("⏱️ Jornada Ordinaria", f"{df_tot_nom['Jornada Ordinaria (h)'].sum():,.2f} h")
         kn3.metric("⚡ HE Ord. Netas", f"{df_tot_nom['HE Ordinarias Netas (h)'].sum():,.2f} h")
         kn4.metric("🌟 Dom + Fest (h)", f"{(df_tot_nom['Dominicales (h)'].sum() + df_tot_nom['Festivos (h)'].sum()):,.2f} h")
@@ -2173,11 +2230,83 @@ def render_tab_estadisticas_dias():
                 "y **Novedades_Jornada_Incompleta**."
             )
 
-    # Alertas operativas explícitas (cruces y jornadas incompletas)
+    # Alertas operativas GESTIONABLES (Cruces de horario)
     if not df_cruces.empty:
-        with st.expander(f"🚨 Alertas de Cruces de Horario detectados ({len(df_cruces) // 2} casos — revisar antes de pagar)", expanded=True):
-            st.caption("Colaboradores con 2 turnos registrados en la misma fecha en sedes distintas:")
-            st.dataframe(df_cruces, use_container_width=True, hide_index=True)
+        with st.expander(f"🚨 Alertas de Cruces de Horario sin resolver ({len(df_cruces) // 2} casos — gestionable aquí)", expanded=True):
+            st.caption(
+                "Si fue un **error/duplicado**, cambia `Validación` a **Rechazado**. "
+                "Si fue un **apoyo real en 2 sedes**, marca la casilla **Confirmar OK (Apoyo real)** y guarda para limpiar la alerta."
+            )
+            df_cruces_ed = df_cruces.copy()
+            df_cruces_ed.insert(0, "Confirmar OK (Apoyo real)", False)
+
+            ed_ver = st.session_state.get("ed_ver", 0)
+            edit_cruces = st.data_editor(
+                df_cruces_ed,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Confirmar OK (Apoyo real)": st.column_config.CheckboxColumn("Confirmar OK (Apoyo real)"),
+                    "Validación": st.column_config.SelectboxColumn(
+                        "Validación",
+                        options=["Aprobado", "Pendiente Aprobación", "Pendiente", "Rechazado"],
+                        required=True,
+                    ),
+                    "Horas Netas": st.column_config.NumberColumn(format="%.2f"),
+                    "Observación / Soporte": st.column_config.TextColumn(width="large"),
+                },
+                disabled=["ID_Reg", "Fecha", "Cédula", "Mensajero", "Sede", "Vehículo", "Ingreso", "Salida Turno", "Horas Netas"],
+                key=f"editor_cruces_nomina_{ed_ver}",
+            )
+
+            if st.button("💾 Guardar Resolución de Cruces", type="primary", key="btn_save_cruces"):
+                updates_cruces = []
+                hubo_cambio_validacion = False
+                for idx_row, fila_ed in edit_cruces.iterrows():
+                    orig = df_cruces.loc[idx_row]
+                    obs_nueva = str(fila_ed["Observación / Soporte"]).strip()
+                    if bool(fila_ed["Confirmar OK (Apoyo real)"]) and "OK -" not in obs_nueva.upper():
+                        obs_nueva = f"{obs_nueva} | OK - Doble turno verificado".strip(" |")
+                    val_nueva = str(fila_ed["Validación"]).strip()
+
+                    if val_nueva != str(orig["Validación"]).strip() or obs_nueva != str(orig["Observación / Soporte"]).strip():
+                        if val_nueva != str(orig["Validación"]).strip():
+                            hubo_cambio_validacion = True
+                        updates_cruces.append({
+                            "ID_Reg": orig["ID_Reg"],
+                            "Cédula": orig["Cédula"],
+                            "Fecha": orig["Fecha"],
+                            "Ingreso": orig["Ingreso"],
+                            "Vehículo": orig["Vehículo"],
+                            "Validación": val_nueva,
+                            "Observación / Soporte": obs_nueva,
+                        })
+
+                if not updates_cruces:
+                    st.info("No marcaste ningún cambio en los cruces de horario.")
+                else:
+                    aviso = st.empty()
+                    aviso.markdown(
+                        '<div class="login-loading-box">⏳ Guardando resolución de cruces y sincronizando, por favor espere...</div>',
+                        unsafe_allow_html=True,
+                    )
+                    res = actualizar_registros_en_sitio_nube(updates_cruces, usuario=st.session_state.auth["nombre"])
+                    if res.get("ok"):
+                        sincronizar_todo_desde_nube(mostrar_toast=False)
+                        if hubo_cambio_validacion:
+                            df_pref_auto = consolidar_desde_registros_aprobados()
+                            if not df_pref_auto.empty:
+                                upsert_prefactura_nube(df_pref_auto, mode="recalc", usuario=st.session_state.auth["nombre"])
+                                sincronizar_todo_desde_nube(mostrar_toast=False)
+                        aviso.empty()
+                        st.session_state["flash_msg"] = (
+                            "success",
+                            f"✅ Se actualizaron {len(updates_cruces)} registro(s) de cruces de horario.",
+                        )
+                        st.rerun()
+                    else:
+                        aviso.empty()
+                        st.error(f"Error al guardar resolución de cruces: {res.get('error')}")
 
     if not df_incompletas.empty:
         with st.expander(f"⚖️ Novedades de Jornada Incompleta (<7h en días ordinarios: {len(df_incompletas)} turnos | {df_incompletas['Faltante (h)'].sum():.2f} h)", expanded=False):
@@ -2613,8 +2742,8 @@ else:
 
         st.divider()
         st.info(
-            "⏱️ **Reglas vigentes:** Jornada base de **7.0 h productivas**, trazabilidad explícita de "
-            "cruces y jornadas incompletas, esquemas por hora sin penalización e **históricos protegidos**."
+            "⏱️ **Reglas vigentes:** Jornada base de **7.0 h productivas**, autorización masiva, "
+            "resolución directa de cruces, esquemas por hora sin penalización e **históricos protegidos**."
         )
         st.caption("Desarrollado por **Gestión Logik**")
 
