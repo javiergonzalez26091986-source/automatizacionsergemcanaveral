@@ -13,7 +13,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.13_recalculo_extras_7h_y_alertas"
+SCHEMA_VERSION = "v3.14_blindaje_historicos_y_servicios"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -384,8 +384,8 @@ def render_encabezado_corporativo(mostrar_badges: bool = True):
             '<div>'
             '<span class="badge-pill">⏱️ Jornada 7h Productivas</span>'
             '<span class="badge-pill">⚖️ Compensación Quincenal</span>'
+            '<span class="badge-pill">🛡️ Históricos Protegidos</span>'
             '<span class="badge-pill">🌙 Control Nocturno Interno</span>'
-            '<span class="badge-pill">📅 Festivos CO</span>'
             '</div>'
         )
 
@@ -448,7 +448,7 @@ def render_barra_usuario_y_acciones(texto_html_strip: str, key_prefix: str):
 
 
 # ==============================================================================
-# 3. CAPA DE PERSISTENCIA CON GOOGLE SHEETS (APPS SCRIPT WEB APP)
+# 3. CAPA DE PERSISTENCIA SEGURA CON GOOGLE SHEETS (SIN BORRADO DE HISTÓRICOS)
 # ==============================================================================
 def _limpiar_texto_id(val) -> str:
     if pd.isna(val) or val is None:
@@ -551,6 +551,7 @@ def normalizar_df_registros(df: pd.DataFrame) -> pd.DataFrame:
     df = df[COLS_REGISTROS].copy()
     df["Fecha"] = df["Fecha"].apply(_normalizar_fecha_str)
     df["Cédula"] = df["Cédula"].apply(_limpiar_texto_id)
+    df = df[df["ID_Reg"].astype(str).str.strip() != ""].copy()
     for col_h in ["Ingreso", "Salida Almuerzo", "Regreso Almuerzo", "Salida Turno"]:
         df[col_h] = df[col_h].apply(_normalizar_hora_str)
     df["Día"] = pd.to_numeric(df["Día"], errors="coerce").fillna(1).astype(int)
@@ -568,6 +569,7 @@ def normalizar_df_prefactura(df: pd.DataFrame) -> pd.DataFrame:
     df = df[COLS_PREFACTURA].copy()
     df["Cédula"] = df["Cédula"].apply(_limpiar_texto_id)
     df["Días Trabajados"] = df["Días Trabajados"].apply(_limpiar_texto_id)
+    df = df[df["Quincena"].astype(str).str.strip() != ""].copy()
     for col_i in ["Cant. Días", "Días Dom/Fest", "Valor Liquidado ($)"]:
         df[col_i] = pd.to_numeric(df[col_i], errors="coerce").fillna(0).astype(int)
     for col_f in ["Horas Extras", "Horas Dom/Fest"]:
@@ -622,7 +624,52 @@ def guardar_fila_nube(nombre_hoja: str, row_dict: dict, usuario: str) -> dict:
         return {"ok": False, "error": str(exc)}
 
 
-def reemplazar_hoja_nube(nombre_hoja: str, df: pd.DataFrame, usuario: str) -> dict:
+def actualizar_registros_en_sitio_nube(updates_list: list[dict], usuario: str) -> dict:
+    """Actualiza solo las celdas editadas en Registros_Diarios sin borrar nunca el histórico."""
+    if not APPS_SCRIPT_URL:
+        return {"ok": False, "error": "APPS_SCRIPT_URL no configurada en Secrets."}
+    try:
+        resp = requests.post(
+            APPS_SCRIPT_URL,
+            json={
+                "action": "update_registros",
+                "sheet": "Registros_Diarios",
+                "updates": updates_list,
+                "usuario": usuario,
+            },
+            timeout=22,
+        )
+        resp.raise_for_status()
+        return resp.json()
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def upsert_prefactura_nube(df: pd.DataFrame, mode: str, usuario: str) -> dict:
+    """Actualiza Prefactura sin borrar quincenas históricas (mode='recalc' o 'audit_edit')."""
+    if not APPS_SCRIPT_URL:
+        return {"ok": False, "error": "APPS_SCRIPT_URL no configurada en Secrets."}
+    try:
+        registros = df.fillna("").to_dict(orient="records")
+        resp = requests.post(
+            APPS_SCRIPT_URL,
+            json={
+                "action": "upsert_prefactura",
+                "sheet": "Prefactura",
+                "mode": mode,
+                "rows": registros,
+                "usuario": usuario,
+            },
+            timeout=22,
+        )
+        resp.raise_for_status()
+        return resp.json()
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def reemplazar_hoja_maestra_nube(nombre_hoja: str, df: pd.DataFrame, usuario: str) -> dict:
+    """Solo para tablas de configuración (Personal, Tarifas, Usuarios_Admin)."""
     if not APPS_SCRIPT_URL:
         return {"ok": False, "error": "APPS_SCRIPT_URL no configurada en Secrets."}
     try:
@@ -906,11 +953,9 @@ def generar_siguiente_id_registro() -> str:
 def consolidar_desde_registros_aprobados() -> pd.DataFrame:
     """
     Consolida turnos Aprobados para cobro a Cañaveral:
-    - Recalcula automáticamente Horas Extras desde Horas Netas (base 7.0 h) para proteger contra
-      archivos importados con HE=0.
-    - En días ordinarios: compensa faltantes (<7h) contra extras (>7h).
-    - En domingos/festivos: no descuenta faltantes.
-    - Horas Nocturnas NO se cobran al cliente (son únicamente para control interno de nómina).
+    - Recalcula automáticamente Horas Extras desde Horas Netas (base 7.0 h).
+    - Si la cédula no está en Personal, etiqueta automáticamente como 'Prestación de Servicios'.
+    - Horas Nocturnas NO entran en el cobro al cliente (solo control interno de nómina).
     """
     df_reg = st.session_state.registros_diarios
     if df_reg.empty:
@@ -951,7 +996,7 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
         horas_df = round(grupo["Horas Dom/Fest"].sum(), 2)
 
         match_p = df_pers[df_pers["Cédula"] == cedula]
-        vinculacion = match_p.iloc[0]["Vinculación"] if not match_p.empty else "Fijo / Planta"
+        vinculacion = match_p.iloc[0]["Vinculación"] if not match_p.empty else "Prestación de Servicios"
 
         match_t = df_tarifas[(df_tarifas["Sede"] == sede) & (df_tarifas["Vehículo"] == vehiculo)]
         if not match_t.empty:
@@ -963,11 +1008,11 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
         else:
             t_dia, t_he, t_df_dia, t_df_hora, t_hora_base = 173000.0, 25800.0, 0.0, 28900.0, 0.0
 
-        # Regla 1: Esquema especial 100% por hora (ej. Pollos Villa Colombia $33.000/h)
+        # Regla 1: Esquema especial 100% por hora (Pollos Villa Colombia)
         if t_dia == 0 and t_hora_base > 0:
             horas_netas_total = round(grupo["Horas Netas"].sum(), 2)
             valor_total = int(round(horas_netas_total * t_hora_base))
-        # Regla 2: Tarifa Domingo a Domingo sin recargo aparte (ej. Vans $250.000 / $291.000)
+        # Regla 2: Tarifa Domingo a Domingo sin recargo aparte (Vans)
         elif t_df_dia == 0 and t_df_hora == 0:
             valor_total = int(round((cant_dias * t_dia) + (he_total * t_he)))
         # Regla 3: Tarifa diaria ordinaria + recargo Dom/Fest por hora (Moto, Shopper, Moto Carguero)
@@ -985,7 +1030,10 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
 
         if not df_prev_pref.empty:
             prev_match = df_prev_pref[
-                (df_prev_pref["Quincena"] == quincena) & (df_prev_pref["Cédula"] == cedula)
+                (df_prev_pref["Quincena"] == quincena)
+                & (df_prev_pref["Sede"] == sede)
+                & (df_prev_pref["Cédula"] == cedula)
+                & (df_prev_pref["Vehículo"] == vehiculo)
             ]
             if not prev_match.empty:
                 obs_fabian = prev_match.iloc[0]["Observación Cañaveral (Fabián)"]
@@ -1420,7 +1468,7 @@ def render_vista_trabajador():
 
 
 # ==============================================================================
-# 8. MÓDULO ENCARGADO DE PUNTO / MARCACIONES DIARIAS
+# 8. MÓDULO ENCARGADO DE PUNTO / MARCACIONES DIARIAS (EDICIÓN EN SITIO SEGURA)
 # ==============================================================================
 def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
     sede_asignada = st.session_state.auth.get("sede_asignada", "Todas")
@@ -1435,7 +1483,7 @@ def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
         )
     else:
         st.markdown(
-            f'<div class="role-strip">📋 <b>Validación de Marcaciones Diarias{etiqueta_sede}</b> — Al aprobar turnos y guardar, la <b>Prefactura</b> se actualiza automáticamente.</div>',
+            f'<div class="role-strip">📋 <b>Validación de Marcaciones Diarias{etiqueta_sede}</b> — Las validaciones se guardan <b>en sitio</b> sin borrar históricos y actualizan automáticamente la Prefactura.</div>',
             unsafe_allow_html=True,
         )
 
@@ -1501,8 +1549,8 @@ def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
 
     st.subheader("✅ Bandeja de Validación Diaria")
     st.caption(
-        "Puedes corregir el **Vehículo** si venía sin definir y cambiar **Validación** a *Aprobado* o *Rechazado*. "
-        "Al guardar, la Prefactura quincenal se recalcula automáticamente."
+        "Puedes corregir el **Vehículo** y cambiar **Validación** a *Aprobado* o *Rechazado*. "
+        "Al guardar, se actualizan únicamente las filas modificadas (históricos 100% protegidos)."
     )
 
     vehiculos_opts = sorted(st.session_state.tarifas["Vehículo"].unique().tolist()) or ["Moto", "Van", "Shopper", "Moto Carguero"]
@@ -1540,6 +1588,8 @@ def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
 
     if st.button("💾 Confirmar Validaciones y Actualizar Prefactura", type="primary"):
         df_maestro_upd = normalizar_df_registros(st.session_state.registros_diarios.copy())
+        updates_payload = []
+
         for _, fila_ed in edit_reg.iterrows():
             mask = (
                 (df_maestro_upd["ID_Reg"] == fila_ed["ID_Reg"])
@@ -1547,40 +1597,55 @@ def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
                 & (df_maestro_upd["Fecha"] == fila_ed["Fecha"])
                 & (df_maestro_upd["Ingreso"] == fila_ed["Ingreso"])
             )
-            df_maestro_upd.loc[mask, "Vehículo"] = fila_ed["Vehículo"]
-            df_maestro_upd.loc[mask, "Validación"] = fila_ed["Validación"]
-            df_maestro_upd.loc[mask, "Observación / Soporte"] = fila_ed["Observación / Soporte"]
+            if mask.any():
+                orig = df_maestro_upd.loc[mask].iloc[0]
+                if (
+                    str(orig["Vehículo"]) != str(fila_ed["Vehículo"])
+                    or str(orig["Validación"]) != str(fila_ed["Validación"])
+                    or str(orig["Observación / Soporte"]) != str(fila_ed["Observación / Soporte"])
+                ):
+                    df_maestro_upd.loc[mask, "Vehículo"] = fila_ed["Vehículo"]
+                    df_maestro_upd.loc[mask, "Validación"] = fila_ed["Validación"]
+                    df_maestro_upd.loc[mask, "Observación / Soporte"] = fila_ed["Observación / Soporte"]
+                    updates_payload.append({
+                        "ID_Reg": fila_ed["ID_Reg"],
+                        "Cédula": fila_ed["Cédula"],
+                        "Fecha": fila_ed["Fecha"],
+                        "Ingreso": fila_ed["Ingreso"],
+                        "Vehículo": fila_ed["Vehículo"],
+                        "Validación": fila_ed["Validación"],
+                        "Observación / Soporte": fila_ed["Observación / Soporte"],
+                    })
+
+        if not updates_payload:
+            st.info("No se detectaron cambios nuevos en la tabla.")
+            return
 
         aviso = st.empty()
         aviso.markdown(
-            '<div class="login-loading-box">⏳ Guardando validaciones y actualizando Prefactura automáticamente, por favor espere...</div>',
+            '<div class="login-loading-box">⏳ Guardando cambios en sitio y actualizando Prefactura, por favor espere...</div>',
             unsafe_allow_html=True,
         )
-        res = reemplazar_hoja_nube(
-            "Registros_Diarios",
-            df_maestro_upd,
-            usuario=st.session_state.auth["nombre"],
-        )
+        res = actualizar_registros_en_sitio_nube(updates_payload, usuario=st.session_state.auth["nombre"])
         if res.get("ok"):
             st.session_state.registros_diarios = df_maestro_upd
             df_pref_auto = consolidar_desde_registros_aprobados()
-            res_pf = reemplazar_hoja_nube(
-                "Prefactura",
-                df_pref_auto,
-                usuario=st.session_state.auth["nombre"],
-            )
-            aviso.empty()
-            if res_pf.get("ok"):
-                st.session_state.prefactura_q1 = normalizar_df_prefactura(df_pref_auto)
-                st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
-                st.session_state.ultima_sincro = ahora_colombia().strftime("%I:%M:%S %p")
-                st.session_state["flash_msg"] = (
-                    "success",
-                    "✅ Validaciones guardadas y Prefactura actualizada automáticamente.",
-                )
-                st.rerun()
+            if not df_pref_auto.empty:
+                res_pf = upsert_prefactura_nube(df_pref_auto, mode="recalc", usuario=st.session_state.auth["nombre"])
+                aviso.empty()
+                if res_pf.get("ok"):
+                    sincronizar_todo_desde_nube(mostrar_toast=False)
+                    st.session_state["flash_msg"] = (
+                        "success",
+                        f"✅ {len(updates_payload)} turno(s) actualizado(s) en sitio y Prefactura sincronizada (históricos protegidos).",
+                    )
+                    st.rerun()
+                else:
+                    st.warning(f"Validaciones guardadas, pero hubo un error al actualizar Prefactura: {res_pf.get('error')}")
             else:
-                st.warning(f"Validaciones guardadas, pero hubo un error al actualizar Prefactura: {res_pf.get('error')}")
+                aviso.empty()
+                st.session_state["flash_msg"] = ("success", f"✅ {len(updates_payload)} turno(s) actualizado(s) en sitio.")
+                st.rerun()
         else:
             aviso.empty()
             st.error(f"Error al guardar validaciones: {res.get('error')}")
@@ -1608,7 +1673,6 @@ def render_kpis_gerenciales():
 def render_tab_prefactura(modo_auditor=False):
     mostrar_aviso_pendiente()
 
-    # Alerta visible para Administración SERGEM si hay turnos excluidos o sin vehículo
     if not modo_auditor:
         df_r = st.session_state.registros_diarios
         if not df_r.empty:
@@ -1663,20 +1727,14 @@ def render_tab_prefactura(modo_auditor=False):
                 if not df_nuevos.empty:
                     aviso = st.empty()
                     aviso.markdown(
-                        '<div class="login-loading-box">⏳ Recalculando extras (base 7h) y guardando prefactura, por favor espere...</div>',
+                        '<div class="login-loading-box">⏳ Recalculando extras (base 7h) y actualizando Prefactura sin borrar históricos...</div>',
                         unsafe_allow_html=True,
                     )
-                    res = reemplazar_hoja_nube(
-                        "Prefactura",
-                        df_nuevos,
-                        usuario=st.session_state.auth["nombre"],
-                    )
+                    res = upsert_prefactura_nube(df_nuevos, mode="recalc", usuario=st.session_state.auth["nombre"])
                     aviso.empty()
                     if res.get("ok"):
-                        st.session_state.prefactura_q1 = normalizar_df_prefactura(df_nuevos.copy())
-                        st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
-                        st.session_state.ultima_sincro = ahora_colombia().strftime("%I:%M:%S %p")
-                        st.session_state["flash_msg"] = ("success", "✅ Prefactura recalculada (base 7h) y actualizada en línea.")
+                        sincronizar_todo_desde_nube(mostrar_toast=False)
+                        st.session_state["flash_msg"] = ("success", "✅ Prefactura recalculada (base 7h) y actualizada protegiendo históricos.")
                         st.rerun()
                     else:
                         st.error(f"Error al guardar Prefactura: {res.get('error')}")
@@ -1734,31 +1792,16 @@ def render_tab_prefactura(modo_auditor=False):
     c_save, c_dl, c_info = st.columns([1.2, 1.3, 2.0])
     with c_save:
         if st.button("💾 Guardar Glosas / Auditoría", type="primary", use_container_width=True, key=f"sv_pf_{modo_auditor}"):
-            df_actualizado = normalizar_df_prefactura(st.session_state.prefactura_q1.copy())
-            for _, fila_ed in edited_df.iterrows():
-                mask = (df_actualizado["Quincena"] == fila_ed["Quincena"]) & (
-                    df_actualizado["Cédula"] == fila_ed["Cédula"]
-                )
-                df_actualizado.loc[mask, "Observación Cañaveral (Fabián)"] = fila_ed["Observación Cañaveral (Fabián)"]
-                df_actualizado.loc[mask, "Respuesta / Ajuste SERGEM"] = fila_ed["Respuesta / Ajuste SERGEM"]
-                df_actualizado.loc[mask, "Estado Auditoría"] = fila_ed["Estado Auditoría"]
-
             aviso = st.empty()
             aviso.markdown(
-                '<div class="login-loading-box">⏳ Guardando cambios de auditoría y actualizando indicadores, por favor espere...</div>',
+                '<div class="login-loading-box">⏳ Guardando observaciones de auditoría en sitio...</div>',
                 unsafe_allow_html=True,
             )
-            res = reemplazar_hoja_nube(
-                "Prefactura",
-                df_actualizado,
-                usuario=st.session_state.auth["nombre"],
-            )
+            res = upsert_prefactura_nube(edited_df, mode="audit_edit", usuario=st.session_state.auth["nombre"])
             aviso.empty()
             if res.get("ok"):
-                st.session_state.prefactura_q1 = df_actualizado
-                st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
-                st.session_state.ultima_sincro = ahora_colombia().strftime("%I:%M:%S %p")
-                st.session_state["flash_msg"] = ("success", "✅ Observaciones, estados y tarjetas actualizados en línea.")
+                sincronizar_todo_desde_nube(mostrar_toast=False)
+                st.session_state["flash_msg"] = ("success", "✅ Observaciones, estados y tarjetas actualizados en sitio.")
                 st.rerun()
             else:
                 st.error(f"Error al guardar: {res.get('error')}")
@@ -1945,7 +1988,7 @@ def render_tab_personal():
                             '<div class="login-loading-box">⏳ Actualizando retiro y tablero, por favor espere...</div>',
                             unsafe_allow_html=True,
                         )
-                        res = reemplazar_hoja_nube(
+                        res = reemplazar_hoja_maestra_nube(
                             "Personal",
                             df_upd,
                             usuario=st.session_state.auth["nombre"],
@@ -2027,7 +2070,7 @@ def render_tab_personal():
             '<div class="login-loading-box">⏳ Guardando usuarios administrativos, por favor espere...</div>',
             unsafe_allow_html=True,
         )
-        res = reemplazar_hoja_nube(
+        res = reemplazar_hoja_maestra_nube(
             "Usuarios_Admin",
             df_adm_clean,
             usuario=st.session_state.auth["nombre"],
@@ -2085,7 +2128,7 @@ def render_tab_tarifas():
             '<div class="login-loading-box">⏳ Guardando matriz de tarifas, por favor espere...</div>',
             unsafe_allow_html=True,
         )
-        res = reemplazar_hoja_nube(
+        res = reemplazar_hoja_maestra_nube(
             "Tarifas",
             tarifas_limpias,
             usuario=st.session_state.auth["nombre"],
@@ -2183,8 +2226,8 @@ def render_tab_digitacion_rapida():
                     sincronizar_todo_desde_nube(mostrar_toast=False)
                     if est_adm == "Aprobado":
                         df_pref_auto = consolidar_desde_registros_aprobados()
-                        reemplazar_hoja_nube("Prefactura", df_pref_auto, usuario=st.session_state.auth["nombre"])
-                        st.session_state.prefactura_q1 = normalizar_df_prefactura(df_pref_auto)
+                        upsert_prefactura_nube(df_pref_auto, mode="recalc", usuario=st.session_state.auth["nombre"])
+                        sincronizar_todo_desde_nube(mostrar_toast=False)
                     aviso.empty()
                     st.session_state["flash_msg"] = (
                         "success",
@@ -2223,7 +2266,7 @@ else:
         st.divider()
         st.info(
             "⏱️ **Reglas vigentes:** Jornada base de **7.0 h productivas**, compensación automática de "
-            "faltantes ordinarios contra extras, festivos sin descuento y control nocturno exclusivo para nómina interna."
+            "faltantes ordinarios contra extras, festivos sin descuento, **históricos protegidos** y control nocturno interno."
         )
         st.caption("Desarrollado por **Gestión Logik**")
 
@@ -2239,7 +2282,7 @@ else:
 
     elif rol_actual == "admin_sergem":
         render_barra_usuario_y_acciones(
-            f'🔐 <b>Panel Administración SERGEM ({st.session_state.auth["nombre"]})</b> — Control total de prefacturación, validación de turnos, digitación rápida, personal y tarifas.',
+            f'🔐 <b>Panel Administración SERGEM ({st.session_state.auth["nombre"]})</b> — Control total de prefacturación, validación en sitio, digitación rápida, personal y tarifas.',
             key_prefix="admin_sergem",
         )
         render_kpis_gerenciales()
