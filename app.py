@@ -13,7 +13,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.15_nomina_total_y_detalle_fix_domfest"
+SCHEMA_VERSION = "v3.16_trazabilidad_novedades_y_por_hora"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -383,7 +383,7 @@ def render_encabezado_corporativo(mostrar_badges: bool = True):
         badges_html = (
             '<div>'
             '<span class="badge-pill">⏱️ Jornada 7h Productivas</span>'
-            '<span class="badge-pill">⚖️ Compensación Quincenal</span>'
+            '<span class="badge-pill">⚖️ Trazabilidad de Novedades</span>'
             '<span class="badge-pill">🛡️ Históricos Protegidos</span>'
             '<span class="badge-pill">💼 Nómina Total + Detalle</span>'
             '</div>'
@@ -400,7 +400,7 @@ def render_encabezado_corporativo(mostrar_badges: bool = True):
         f'<div class="corp-logo-box">{html_logo_der}</div>'
         '</div>'
         '<div class="corp-sub-banner">'
-        '<p>Marcación diaria con almuerzo real, prefacturación comercial y módulo interno de nómina totalizada y al detalle.</p>'
+        '<p>Marcación diaria con almuerzo real, prefacturación comercial, alertas de novedades y módulo interno de nómina totalizada y al detalle.</p>'
         f'{badges_html}'
         '</div>'
         '</div>'
@@ -789,8 +789,21 @@ def mostrar_aviso_pendiente():
 
 
 # ==============================================================================
-# 4. MOTOR DE CÁLCULO HORARIO, PREFACTURA Y NÓMINA LABORAL
+# 4. MOTOR DE CÁLCULO HORARIO, PREFACTURA, NÓMINA Y AUDITORÍA DE NOVEDADES
 # ==============================================================================
+def obtener_set_esquemas_por_hora() -> set[tuple[str, str]]:
+    """Devuelve el conjunto de (Sede, Vehículo) que se liquidan 100% por hora (Tarifa Día == 0 y Valor Hora Base > 0)."""
+    df_t = st.session_state.get("tarifas", pd.DataFrame())
+    if df_t.empty or "Valor Hora Base ($)" not in df_t.columns:
+        return set()
+    por_hora = df_t[(df_t["Tarifa Día ($)"] == 0) & (df_t["Valor Hora Base ($)"] > 0)]
+    return set(zip(por_hora["Sede"].astype(str).str.strip(), por_hora["Vehículo"].astype(str).str.strip()))
+
+
+def es_esquema_por_hora(sede: str, vehiculo: str) -> bool:
+    return (str(sede).strip(), str(vehiculo).strip()) in obtener_set_esquemas_por_hora()
+
+
 def _solapamiento_minutos(ini1: datetime, fin1: datetime, ini2: datetime, fin2: datetime) -> float:
     inicio_max = max(ini1, ini2)
     fin_min = min(fin1, fin2)
@@ -826,6 +839,7 @@ def calcular_jornada_automatica(
     h_reg_almuerzo: time,
     h_salida: time,
     jornada_base: float = 7.0,
+    por_hora: bool = False,
 ) -> dict:
     dt_ing = datetime.combine(fecha_op, h_ingreso)
     dt_sal_alm = datetime.combine(fecha_op, h_sal_almuerzo)
@@ -848,7 +862,11 @@ def calcular_jornada_automatica(
     es_dom_fest = (fecha_op.weekday() == 6) or (fecha_op.strftime("%Y-%m-%d") in FESTIVOS_COLOMBIA)
     tipo_dia = "Domingo / Festivo" if es_dom_fest else "Ordinario"
 
-    if es_dom_fest:
+    if por_hora:
+        # Esquema 100% por hora (ej. Pollos Villa Colombia): nunca genera faltantes negativos ni extras sobre base 7h
+        horas_extras = 0.0
+        horas_recargo_df = horas_netas if es_dom_fest else 0.0
+    elif es_dom_fest:
         horas_extras = round(max(0.0, horas_netas - jornada_base), 2)
         horas_recargo_df = horas_netas
     else:
@@ -861,6 +879,7 @@ def calcular_jornada_automatica(
         "dia_semana": dia_semana,
         "tipo_dia": tipo_dia,
         "es_dom_fest": es_dom_fest,
+        "por_hora": por_hora,
         "min_almuerzo": int(round(min_almuerzo)),
         "horas_netas": horas_netas,
         "horas_extras": horas_extras,
@@ -948,7 +967,7 @@ def generar_siguiente_id_registro() -> str:
 
 
 def detectar_cruces_horario(df_registros: pd.DataFrame) -> pd.DataFrame:
-    """Detecta si un mismo colaborador tiene 2 o más turnos aprobados/pendientes el mismo día."""
+    """Detecta si un mismo colaborador tiene 2 o más turnos el mismo día (ej. cubriendo dos sedes)."""
     if df_registros.empty:
         return pd.DataFrame()
     activos = df_registros[df_registros["Validación"].astype(str).str.strip() != "Rechazado"].copy()
@@ -962,14 +981,44 @@ def detectar_cruces_horario(df_registros: pd.DataFrame) -> pd.DataFrame:
     ]
 
 
+def detectar_novedades_jornada_incompleta(df_registros: pd.DataFrame) -> pd.DataFrame:
+    """
+    Identifica turnos de días ordinarios con menos de 7.0 h productivas,
+    EXCLUYENDO servicios 100% por hora (como Pollos Villa Colombia) para mostrar
+    únicamente novedades reales de jornada incompleta.
+    """
+    if df_registros.empty:
+        return pd.DataFrame()
+    jornada_base = float(st.session_state.get("jornada_base", 7.0))
+    set_por_hora = obtener_set_esquemas_por_hora()
+
+    activos = df_registros[
+        (df_registros["Validación"].astype(str).str.strip() != "Rechazado")
+        & (df_registros["Tipo Día"].astype(str).str.strip() != "Domingo / Festivo")
+    ].copy()
+    if activos.empty:
+        return pd.DataFrame()
+
+    es_ph = activos.apply(lambda r: (str(r["Sede"]).strip(), str(r["Vehículo"]).strip()) in set_por_hora, axis=1)
+    incompletos = activos[(~es_ph) & (activos["Horas Netas"] < jornada_base)].copy()
+    if incompletos.empty:
+        return pd.DataFrame()
+
+    incompletos["Faltante (h)"] = (jornada_base - incompletos["Horas Netas"]).round(2)
+    return incompletos[
+        ["ID_Reg", "Fecha", "Día Semana", "Sede", "Cédula", "Mensajero", "Vehículo", "Ingreso", "Salida Turno", "Horas Netas", "Faltante (h)", "Observación / Soporte"]
+    ].sort_values(by=["Fecha", "Mensajero"], ascending=[False, True])
+
+
 def construir_tablas_nomina(df_registros: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Construye las 2 tablas de nómina interna SERGEM (superando el Excel manual actual):
-    1) df_totalizado: desglose laboral por colaborador (Jornada Ordinaria, HE Ordinarias,
-       Dominicales <=7h, HE Dominicales >7h, Festivos <=7h, HE Festivas >7h, Nocturnas 7pm-6am, Total Horas).
-    2) df_detalle: desglose turno por turno (día a día) con cada concepto calculado.
+    Construye las 2 tablas de nómina interna SERGEM:
+    1) df_totalizado: desglose laboral por colaborador.
+    2) df_detalle: desglose turno por turno (día a día).
+    Excluye servicios 100% por hora de la penalización por faltante (<7h).
     """
     jornada_base = float(st.session_state.get("jornada_base", 7.0))
+    set_por_hora = obtener_set_esquemas_por_hora()
     df_aprob = df_registros[df_registros["Validación"] == "Aprobado"].copy()
     if df_aprob.empty:
         return pd.DataFrame(), pd.DataFrame()
@@ -982,10 +1031,13 @@ def construir_tablas_nomina(df_registros: pd.DataFrame) -> tuple[pd.DataFrame, p
     det_rows = []
     for _, r in df_aprob.iterrows():
         fecha_s = str(r["Fecha"]).strip()
+        sede_s = str(r["Sede"]).strip()
+        veh_s = str(r["Vehículo"]).strip()
         h_net = round(float(r["Horas Netas"]), 2)
         h_noc = round(float(r["Horas Nocturnas (7pm-6am)"]), 2)
         es_festivo = fecha_s in FESTIVOS_COLOMBIA
         es_domingo = (str(r["Día Semana"]).strip().lower() == "domingo") and (not es_festivo)
+        por_hora = (sede_s, veh_s) in set_por_hora
 
         j_ord = 0.0
         bal_he_ord = 0.0
@@ -994,7 +1046,11 @@ def construir_tablas_nomina(df_registros: pd.DataFrame) -> tuple[pd.DataFrame, p
         fest_ord = 0.0
         he_fest = 0.0
 
-        if es_festivo:
+        if por_hora:
+            j_ord = h_net
+            bal_he_ord = 0.0
+            tipo_nom = "Por Hora"
+        elif es_festivo:
             fest_ord = round(min(h_net, jornada_base), 2)
             he_fest = round(max(0.0, h_net - jornada_base), 2)
             tipo_nom = "Festivo"
@@ -1016,8 +1072,8 @@ def construir_tablas_nomina(df_registros: pd.DataFrame) -> tuple[pd.DataFrame, p
             "Cédula": ced,
             "Mensajero": r["Mensajero"],
             "Vinculación": mapa_vinc.get(ced, "Prestación de Servicios"),
-            "Sede": r["Sede"],
-            "Vehículo": r["Vehículo"],
+            "Sede": sede_s,
+            "Vehículo": veh_s,
             "Ingreso": r["Ingreso"],
             "Salida Almuerzo": r["Salida Almuerzo"],
             "Regreso Almuerzo": r["Regreso Almuerzo"],
@@ -1064,14 +1120,6 @@ def construir_tablas_nomina(df_registros: pd.DataFrame) -> tuple[pd.DataFrame, p
 
 
 def consolidar_desde_registros_aprobados() -> pd.DataFrame:
-    """
-    Consolida turnos Aprobados para cobro comercial a Cañaveral:
-    - Regla 1 (Por hora, ej. Pollos Villa Colombia): Horas Netas * Valor Hora Base.
-    - Regla 2 (Vans Domingo a Domingo, Recargo Dom/Fest == 0): Cant. Días * Tarifa Día + HE (>7h) * Valor HE.
-    - Regla 3 (Moto, Shopper, Moto Carguero con Recargo Dom/Fest > 0):
-      * Días Ordinarios: Días Ord * Tarifa Día + Balance HE Ordinarias (>0) * Valor HE.
-      * Domingos/Festivos: Todas las horas trabajadas * Valor Hora Recargo Dom/Fest (SIN doble cobro de HE).
-    """
     df_reg = st.session_state.registros_diarios
     if df_reg.empty:
         return pd.DataFrame(columns=COLS_PREFACTURA)
@@ -1112,25 +1160,20 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
         else:
             t_dia, t_he, t_df_dia, t_df_hora, t_hora_base = 173000.0, 25800.0, 0.0, 28900.0, 0.0
 
-        # Calcular balance de horas extras según el esquema tarifario
         g_ord = grupo[grupo["Tipo Día"] != "Domingo / Festivo"]
         g_df = grupo[grupo["Tipo Día"] == "Domingo / Festivo"]
         bal_he_ord = round((g_ord["Horas Netas"] - jornada_base).sum(), 2) if not g_ord.empty else 0.0
         he_df_exceso = round((g_df["Horas Netas"] - jornada_base).clip(lower=0.0).sum(), 2) if not g_df.empty else 0.0
 
-        # Regla 1: Esquema especial 100% por hora (Pollos Villa Colombia)
         if t_dia == 0 and t_hora_base > 0:
             he_total = 0.0
             balance_he = 0.0
             horas_netas_total = round(grupo["Horas Netas"].sum(), 2)
             valor_total = int(round(horas_netas_total * t_hora_base))
-        # Regla 2: Tarifa Domingo a Domingo sin recargo aparte (Vans)
         elif t_df_dia == 0 and t_df_hora == 0:
             balance_he = round(bal_he_ord + he_df_exceso, 2)
             he_total = max(0.0, balance_he)
             valor_total = int(round((cant_dias * t_dia) + (he_total * t_he)))
-        # Regla 3: Tarifa diaria ordinaria + recargo Dom/Fest por hora (Moto, Shopper, Moto Carguero)
-        # En domingos/festivos todas las horas ya se cobran a t_df_hora -> NO se duplican en HE ordinarias
         else:
             balance_he = bal_he_ord
             he_total = max(0.0, balance_he)
@@ -1270,15 +1313,18 @@ def generar_excel_nomina_interna(
     df_totalizado: pd.DataFrame,
     df_detalle: pd.DataFrame,
     df_cruces: pd.DataFrame,
+    df_incompletas: pd.DataFrame,
     periodo_label: str,
 ) -> bytes:
-    """Genera el Excel completo de Nómina SERGEM con pestañas Totalizada, Al Detalle y Alertas de Cruces."""
+    """Genera el Excel completo de Nómina SERGEM con Totalizada, Detalle Diario, Cruces y Jornadas Incompletas."""
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         df_totalizado.to_excel(writer, index=False, sheet_name="Nomina_Totalizada", startrow=3)
         df_detalle.to_excel(writer, index=False, sheet_name="Nomina_Detalle_Diario", startrow=2)
         if not df_cruces.empty:
             df_cruces.to_excel(writer, index=False, sheet_name="Alertas_Cruces_Horario", startrow=2)
+        if not df_incompletas.empty:
+            df_incompletas.to_excel(writer, index=False, sheet_name="Novedades_Jornada_Incompleta", startrow=2)
 
         wb = writer.book
         navy_fill = PatternFill(start_color="0F2942", end_color="0F2942", fill_type="solid")
@@ -1291,7 +1337,6 @@ def generar_excel_nomina_interna(
             bottom=Side(style="thin", color="CBD5E0"),
         )
 
-        # Estilizar Nomina_Totalizada
         ws = wb["Nomina_Totalizada"]
         last_col_letter = get_column_letter(len(df_totalizado.columns))
         ws.merge_cells(f"A1:{last_col_letter}1")
@@ -1302,7 +1347,7 @@ def generar_excel_nomina_interna(
         ws.row_dimensions[1].height = 28
 
         ws.merge_cells(f"A2:{last_col_letter}2")
-        ws["A2"] = f"Generado el {ahora_colombia().strftime('%d/%m/%Y %I:%M %p')} (Hora Colombia) | Incluye Jornada Ordinaria, HE, Dominicales, Festivos y Recargos Nocturnos (7pm-6am)"
+        ws["A2"] = f"Generado el {ahora_colombia().strftime('%d/%m/%Y %I:%M %p')} (Hora Colombia) | Jornada Ordinaria, HE, Dominicales, Festivos y Recargos Nocturnos (7pm-6am)"
         ws["A2"].font = Font(name="Calibri", size=10, italic=True, color="1E4E79")
         ws.row_dimensions[2].height = 20
 
@@ -1341,7 +1386,6 @@ def generar_excel_nomina_interna(
             ws.cell(row=tot_r, column=c_idx).fill = tot_fill
             ws.cell(row=tot_r, column=c_idx).border = thin_border
 
-        # Estilizar Nomina_Detalle_Diario
         ws_det = wb["Nomina_Detalle_Diario"]
         last_det_l = get_column_letter(len(df_detalle.columns))
         ws_det.merge_cells(f"A1:{last_det_l}1")
@@ -1595,11 +1639,14 @@ def render_vista_trabajador():
         h_reg_alm = c3.time_input("3. Regreso de Almuerzo:", value=time(13, 0))
         h_sal = c4.time_input("4. Salida de Turno:", value=time(16, 30))
 
+        es_ph = es_esquema_por_hora(sede_turno, vehiculo_turno)
         calc = calcular_jornada_automatica(
-            fecha_op, h_ing, h_sal_alm, h_reg_alm, h_sal, st.session_state.jornada_base
+            fecha_op, h_ing, h_sal_alm, h_reg_alm, h_sal, st.session_state.jornada_base, por_hora=es_ph
         )
 
-        if calc["es_dom_fest"]:
+        if es_ph:
+            detalle_extra = "⏱️ Esquema 100% por hora (sin faltante ni extras sobre base 7h)"
+        elif calc["es_dom_fest"]:
             detalle_extra = f"🌟 Recargo Dom/Fest: **{calc['horas_recargo_df']:.2f} h** (sin descuento de tiempo)"
         elif calc["horas_extras"] > 0:
             detalle_extra = f"⚡ Horas extras: **+{calc['horas_extras']:.2f} h**"
@@ -1755,11 +1802,17 @@ def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
     pendientes = df_reg[df_reg["Validación"].isin(["Pendiente", "Pendiente Aprobación"])]
     aprobados = df_reg[df_reg["Validación"] == "Aprobado"]
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("⏳ Pendientes (Vista)", f"{len(pendientes)} registros")
-    m2.metric("✅ Aprobados (Vista)", f"{len(aprobados)} registros")
-    m3.metric("⚡ Balance Extras (Vista)", f"{df_reg['Horas Extras'].sum() if not df_reg.empty else 0.0:.2f} h")
-    m4.metric("🌙 Nocturnas Aprob. (Nómina)", f"{aprobados['Horas Nocturnas (7pm-6am)'].sum() if not aprobados.empty else 0.0:.2f} h")
+    # Separar Extras Reales (>0) vs Faltantes Ordinarios Reales (<7h excluyendo esquemas por hora)
+    he_reales = df_reg[df_reg["Horas Extras"] > 0]["Horas Extras"].sum() if not df_reg.empty else 0.0
+    df_incomp_vista = detectar_novedades_jornada_incompleta(df_reg)
+    faltantes_reales = df_incomp_vista["Faltante (h)"].sum() if not df_incomp_vista.empty else 0.0
+
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("⏳ Pendientes", f"{len(pendientes)}")
+    m2.metric("✅ Aprobados", f"{len(aprobados)}")
+    m3.metric("⚡ Extras Reales", f"{he_reales:.2f} h")
+    m4.metric("⚖️ Faltantes (<7h)", f"{faltantes_reales:.2f} h", f"{len(df_incomp_vista)} novedades")
+    m5.metric("🌙 Nocturnas (Nómina)", f"{aprobados['Horas Nocturnas (7pm-6am)'].sum() if not aprobados.empty else 0.0:.2f} h")
 
     st.subheader("✅ Bandeja de Validación Diaria")
     st.caption(
@@ -1901,7 +1954,7 @@ def render_tab_prefactura(modo_auditor=False):
             if not cruces.empty:
                 st.error(
                     f"🚨 **Alerta de cruces de horario:** Se detectaron **{len(cruces) // 2} caso(s)** de colaboradores "
-                    f"con 2 turnos el mismo día en distintas sedes. Revísalos en la pestaña **4. Estadística y Nómina** antes de facturar."
+                    f"con 2 turnos el mismo día en distintas sedes. Revísalos en **4. Nómina y Estadística** antes de facturar."
                 )
 
     df_pref = st.session_state.prefactura_q1.copy()
@@ -1946,7 +1999,7 @@ def render_tab_prefactura(modo_auditor=False):
                 if not df_nuevos.empty:
                     aviso = st.empty()
                     aviso.markdown(
-                        '<div class="login-loading-box">⏳ Recalculando tarifas (sin doble cobro Dom/Fest) y actualizando Prefactura...</div>',
+                        '<div class="login-loading-box">⏳ Recalculando tarifas y actualizando Prefactura sin borrar históricos...</div>',
                         unsafe_allow_html=True,
                     )
                     res = upsert_prefactura_nube(df_nuevos, mode="recalc", usuario=st.session_state.auth["nombre"])
@@ -2046,8 +2099,8 @@ def render_tab_prefactura(modo_auditor=False):
 def render_tab_estadisticas_dias():
     st.subheader("💼 Módulo de Nómina Interna SERGEM (Totalizado + Al Detalle) y Estadística")
     st.caption(
-        "Supera la sábana manual actual: consulta y descarga la nómina **totalizada por colaborador** y **al detalle día por día**, "
-        "separando Jornada Ordinaria, HE Ordinarias, Dominicales, HE Dominicales, Festivos, HE Festivas y Recargos Nocturnos (7pm–6am)."
+        "Consulta y descarga la nómina **totalizada por colaborador** y **al detalle día por día**, "
+        "con trazabilidad explícita de cruces de horario y jornadas incompletas (<7h en días ordinarios)."
     )
 
     df_reg = normalizar_df_registros(st.session_state.registros_diarios.copy())
@@ -2089,8 +2142,8 @@ def render_tab_estadisticas_dias():
         df_det_nom = df_det_nom[df_det_nom["Vinculación"] == filtro_vinc_est].copy()
 
     df_cruces = detectar_cruces_horario(df_reg)
+    df_incompletas = detectar_novedades_jornada_incompleta(df_reg)
 
-    # KPIs rápidos de nómina
     if not df_tot_nom.empty:
         kn1, kn2, kn3, kn4, kn5 = st.columns(5)
         kn1.metric("👥 Colaboradores", f"{len(df_tot_nom)}")
@@ -2101,7 +2154,7 @@ def render_tab_estadisticas_dias():
 
         st.write("")
         periodo_lbl = filtro_quinc_est if filtro_quinc_est != "Todas" else (filtro_mes_est if filtro_mes_est != "Todos los meses" else "Historico_Completo")
-        excel_nom = generar_excel_nomina_interna(df_tot_nom, df_det_nom, df_cruces, periodo_lbl)
+        excel_nom = generar_excel_nomina_interna(df_tot_nom, df_det_nom, df_cruces, df_incompletas, periodo_lbl)
 
         c_dl_n1, c_dl_n2 = st.columns([1.4, 2.6])
         with c_dl_n1:
@@ -2116,24 +2169,30 @@ def render_tab_estadisticas_dias():
             )
         with c_dl_n2:
             st.caption(
-                "Descarga un libro con **Nomina_Totalizada** (con fórmulas SUM), **Nomina_Detalle_Diario** "
-                "(día por día) y **Alertas_Cruces_Horario**."
+                "Descarga **Nomina_Totalizada**, **Nomina_Detalle_Diario**, **Alertas_Cruces_Horario** "
+                "y **Novedades_Jornada_Incompleta**."
             )
 
-    # Alerta de cruces de horario en el periodo filtrado
+    # Alertas operativas explícitas (cruces y jornadas incompletas)
     if not df_cruces.empty:
         with st.expander(f"🚨 Alertas de Cruces de Horario detectados ({len(df_cruces) // 2} casos — revisar antes de pagar)", expanded=True):
-            st.caption("Estos colaboradores tienen 2 turnos registrados en la misma fecha en sedes distintas:")
+            st.caption("Colaboradores con 2 turnos registrados en la misma fecha en sedes distintas:")
             st.dataframe(df_cruces, use_container_width=True, hide_index=True)
 
-    # 1. Vista Totalizada
+    if not df_incompletas.empty:
+        with st.expander(f"⚖️ Novedades de Jornada Incompleta (<7h en días ordinarios: {len(df_incompletas)} turnos | {df_incompletas['Faltante (h)'].sum():.2f} h)", expanded=False):
+            st.caption(
+                "Turnos ordinarios por debajo de 7.0 h productivas (excluye esquemas 100% por hora como Pollos Villa Colombia). "
+                "Estos faltantes se compensan automáticamente contra las horas extras del mismo colaborador."
+            )
+            st.dataframe(df_incompletas, use_container_width=True, hide_index=True)
+
     st.markdown("### 📋 1. Nómina Totalizada por Colaborador")
     if not df_tot_nom.empty:
         st.dataframe(df_tot_nom, use_container_width=True, hide_index=True)
     else:
         st.info("No hay turnos aprobados en este periodo para mostrar nómina.")
 
-    # 2. Vista Al Detalle (interactiva por colaborador)
     st.markdown("### 🔎 2. Nómina Al Detalle (Día por Día)")
     if not df_det_nom.empty:
         lista_mens = sorted(df_det_nom["Mensajero"].unique().tolist())
@@ -2147,12 +2206,28 @@ def render_tab_estadisticas_dias():
 
     st.divider()
     st.markdown("### 📊 3. Estadística Operativa por Día de la Semana")
+    st.caption("Separa **Horas Extras Reales (>0)** y **Faltantes Ordinarios (<7h, excl. por hora)** para evitar distorsiones en la gráfica.")
+
+    set_ph = obtener_set_esquemas_por_hora()
+    jornada_base = float(st.session_state.get("jornada_base", 7.0))
+
+    def _calc_faltante_real(row):
+        if str(row["Tipo Día"]).strip() == "Domingo / Festivo":
+            return 0.0
+        if (str(row["Sede"]).strip(), str(row["Vehículo"]).strip()) in set_ph:
+            return 0.0
+        return round(max(0.0, jornada_base - float(row["Horas Netas"])), 2)
+
+    df_reg["HE_Reales"] = df_reg["Horas Extras"].clip(lower=0.0)
+    df_reg["Faltantes_Ord"] = df_reg.apply(_calc_faltante_real, axis=1)
+
     resumen_dias = (
         df_reg.groupby("Día Semana", as_index=False)
         .agg(
             Turnos_Registrados=("ID_Reg", "count"),
             Total_Horas_Netas=("Horas Netas", "sum"),
-            Balance_Horas_Extras=("Horas Extras", "sum"),
+            Horas_Extras_Reales=("HE_Reales", "sum"),
+            Faltantes_Ordinarios=("Faltantes_Ord", "sum"),
             Horas_Nocturnas_7pm=("Horas Nocturnas (7pm-6am)", "sum"),
         )
     )
@@ -2161,11 +2236,11 @@ def render_tab_estadisticas_dias():
     )
     resumen_dias = resumen_dias.sort_values("Orden").drop(columns=["Orden"])
 
-    c1, c2 = st.columns([1.35, 1.65])
+    c1, c2 = st.columns([1.45, 1.55])
     with c1:
         st.dataframe(resumen_dias, use_container_width=True, hide_index=True)
     with c2:
-        st.bar_chart(resumen_dias.set_index("Día Semana")[["Turnos_Registrados", "Balance_Horas_Extras", "Horas_Nocturnas_7pm"]])
+        st.bar_chart(resumen_dias.set_index("Día Semana")[["Turnos_Registrados", "Horas_Extras_Reales", "Faltantes_Ordinarios", "Horas_Nocturnas_7pm"]])
 
 
 def render_tab_personal():
@@ -2459,8 +2534,9 @@ def render_tab_digitacion_rapida():
             if existe_turno_duplicado(persona["Cédula"], f_str, consultar_nube_si_vacio=True):
                 st.error(f"⚠️ Ya existe un turno registrado para {persona['Nombre Completo']} en la fecha {f_str}.")
             else:
+                es_ph = es_esquema_por_hora(sede_adm, veh_adm)
                 calc = calcular_jornada_automatica(
-                    f_turno, h_in, h_sa, h_ra, h_out, st.session_state.jornada_base
+                    f_turno, h_in, h_sa, h_ra, h_out, st.session_state.jornada_base, por_hora=es_ph
                 )
                 fila = {
                     "ID_Reg": generar_siguiente_id_registro(),
@@ -2537,8 +2613,8 @@ else:
 
         st.divider()
         st.info(
-            "⏱️ **Reglas vigentes:** Jornada base de **7.0 h productivas**, compensación automática de "
-            "faltantes ordinarios contra extras, festivos sin doble cobro, **históricos protegidos** y nómina totalizada + al detalle."
+            "⏱️ **Reglas vigentes:** Jornada base de **7.0 h productivas**, trazabilidad explícita de "
+            "cruces y jornadas incompletas, esquemas por hora sin penalización e **históricos protegidos**."
         )
         st.caption("Desarrollado por **Gestión Logik**")
 
