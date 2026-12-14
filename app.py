@@ -14,7 +14,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.18_prefactura_formato_sergem_v1"
+SCHEMA_VERSION = "v3.19_prefactura_corporativa_grupos"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -390,7 +390,7 @@ def render_encabezado_corporativo(mostrar_badges: bool = True):
         badges_html = (
             '<div>'
             '<span class="badge-pill">⏱️ Jornada 7h Productivas</span>'
-            '<span class="badge-pill">📊 Prefactura por Grupos V1</span>'
+            '<span class="badge-pill">📊 Prefactura por Grupos</span>'
             '<span class="badge-pill">🛡️ Históricos Protegidos</span>'
             '<span class="badge-pill">💼 Nómina Total + Detalle</span>'
             '</div>'
@@ -407,7 +407,7 @@ def render_encabezado_corporativo(mostrar_badges: bool = True):
         f'<div class="corp-logo-box">{html_logo_der}</div>'
         '</div>'
         '<div class="corp-sub-banner">'
-        '<p>Marcación diaria con almuerzo real, prefacturación oficial por grupos, alertas gestionables y nómina totalizada y al detalle.</p>'
+        '<p>Marcación diaria con almuerzo real, prefacturación corporativa por grupos, alertas gestionables y nómina totalizada y al detalle.</p>'
         f'{badges_html}'
         '</div>'
         '</div>'
@@ -1234,7 +1234,7 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
 
 
 # ==============================================================================
-# 5. GENERADORES DE EXCEL OFICIALES (FORMATO EXACTO PREFACTURA SERGEM V1)
+# 5. GENERADORES DE EXCEL OFICIALES (PREFACTURA CORPORATIVA POR GRUPOS)
 # ==============================================================================
 def _clasificar_grupo_prefactura(sede: str) -> str:
     """Clasifica cada sede en las 7 pestañas oficiales solicitadas por SERGEM."""
@@ -1255,7 +1255,7 @@ def _clasificar_grupo_prefactura(sede: str) -> str:
 
 
 def _etiquetas_servicio_v1(vehiculo: str) -> tuple[str, str]:
-    """Devuelve (TIPO DE SERVICIO, DETALLE valor día) según formato PREFACTURA SERGEM V1."""
+    """Devuelve (TIPO DE SERVICIO, DETALLE valor día) según formato comercial SERGEM."""
     v = str(vehiculo).strip().lower()
     if "van" in v:
         return "Van con Conductor", "Valor día Vehículo"
@@ -1270,7 +1270,7 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
     """
     Convierte las líneas consolidadas de Prefactura en filas desglosadas por concepto
     (Valor día, Horas Extras, Valor Hora Dominical/Festivo, Servicio Entrega de Pollos),
-    exactamente como en PREFACTURA SERGEM V1.xlsx.
+    incluyendo Observación Cañaveral, Respuesta SERGEM y Estado Auditoría.
     """
     filas_v1 = []
     if df_pref_grupo.empty:
@@ -1290,6 +1290,7 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
         tipo_serv, det_dia = _etiquetas_servicio_v1(vehiculo)
         obs_can = str(row.get("Observación Cañaveral (Fabián)", "") or "")
         resp_sg = str(row.get("Respuesta / Ajuste SERGEM", "") or "")
+        est_aud = str(row.get("Estado Auditoría", "Pendiente") or "Pendiente")
 
         match_t = df_tarifas[(df_tarifas["Sede"] == sede) & (df_tarifas["Vehículo"] == vehiculo)]
         if not match_t.empty:
@@ -1301,7 +1302,6 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
         else:
             t_dia, t_he, t_df_dia, t_df_hora, t_hora_base = 173000.0, 25800.0, 0.0, 28900.0, 0.0
 
-        # Subconjunto diario de este colaborador/sede/vehículo/quincena para fechas exactas
         sub_d = pd.DataFrame()
         if not df_d.empty:
             sub_d = df_d[
@@ -1328,6 +1328,7 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
                 "VR UNIDAD": t_hora_base,
                 "OBSERVACIÓN CAÑAVERAL": obs_can,
                 "RESPUESTA SERGEM": resp_sg,
+                "ESTADO AUDITORÍA": est_aud,
             })
             continue
 
@@ -1351,6 +1352,7 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
                     "VR UNIDAD": t_dia,
                     "OBSERVACIÓN CAÑAVERAL": obs_can,
                     "RESPUESTA SERGEM": resp_sg,
+                    "ESTADO AUDITORÍA": est_aud,
                 })
             if he_tot > 0:
                 filas_v1.append({
@@ -1364,6 +1366,7 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
                     "VR UNIDAD": t_he,
                     "OBSERVACIÓN CAÑAVERAL": "",
                     "RESPUESTA SERGEM": "",
+                    "ESTADO AUDITORÍA": est_aud,
                 })
         # Caso 3: Tarifa diaria ordinaria + recargo Dom/Fest por hora
         else:
@@ -1384,6 +1387,7 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
                     "VR UNIDAD": t_dia,
                     "OBSERVACIÓN CAÑAVERAL": obs_can,
                     "RESPUESTA SERGEM": resp_sg,
+                    "ESTADO AUDITORÍA": est_aud,
                 })
 
             if he_tot > 0:
@@ -1398,10 +1402,10 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
                     "VR UNIDAD": t_he,
                     "OBSERVACIÓN CAÑAVERAL": "",
                     "RESPUESTA SERGEM": "",
+                    "ESTADO AUDITORÍA": est_aud,
                 })
 
             if h_df_tot > 0 and t_df_hora > 0:
-                # Si tenemos el detalle diario de domingos/festivos, listar cada fecha (como en PREFACTURA SERGEM V1)
                 if not sub_d.empty:
                     sub_df = sub_d[sub_d["Tipo Día"] == "Domingo / Festivo"].sort_values(by="Fecha")
                     for _, rdf in sub_df.iterrows():
@@ -1420,6 +1424,7 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
                             "VR UNIDAD": t_df_hora,
                             "OBSERVACIÓN CAÑAVERAL": "",
                             "RESPUESTA SERGEM": "",
+                            "ESTADO AUDITORÍA": est_aud,
                         })
                 else:
                     filas_v1.append({
@@ -1433,41 +1438,45 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
                         "VR UNIDAD": t_df_hora,
                         "OBSERVACIÓN CAÑAVERAL": "",
                         "RESPUESTA SERGEM": "",
+                        "ESTADO AUDITORÍA": est_aud,
                     })
 
     return filas_v1
 
 
 def _escribir_hoja_v1(wb, nombre_hoja: str, filas_v1: list[dict], periodo_txt: str):
-    """Construye una pestaña con el diseño exacto de PREFACTURA SERGEM V1.xlsx."""
+    """Construye una pestaña ejecutiva corporativa SERGEM con 12 columnas (incluye Estado Auditoría)."""
     ws = wb.create_sheet(title=nombre_hoja)
+    ws.views.sheetView[0].showGridLines = True
 
-    thin = Side(style="thin", color="000000")
-    med = Side(style="medium", color="000000")
-    border_cell = Border(left=thin, right=thin, top=thin, bottom=thin)
-    border_box = Border(left=med, right=med, top=med, bottom=med)
+    thin_gray = Side(style="thin", color="CBD5E0")
+    med_navy = Side(style="medium", color="0F2942")
+    border_cell = Border(left=thin_gray, right=thin_gray, top=thin_gray, bottom=thin_gray)
+    border_total = Border(left=thin_gray, right=thin_gray, top=med_navy, bottom=med_navy)
 
-    fill_green = PatternFill(start_color="92D050", end_color="92D050", fill_type="solid")
-    fill_sub = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
-    fill_hdr = PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid")
+    fill_navy = PatternFill(start_color="0F2942", end_color="0F2942", fill_type="solid")
+    fill_audit_hdr = PatternFill(start_color="1E4E79", end_color="1E4E79", fill_type="solid")
+    fill_banner_sub = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
+    fill_zebra = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    fill_sub = PatternFill(start_color="EBF8FF", end_color="EBF8FF", fill_type="solid")
 
-    # Fila 1: Encabezado corporativo (Logo + SUPERTIENDAS CAÑAVERAL S.A.S. + Nombre Grupo)
-    ws.row_dimensions[1].height = 36
-    ws.merge_cells("B1:G1")
-    ws["B1"] = "SUPERTIENDAS CAÑAVERAL S.A.S."
-    ws["B1"].font = Font(name="Calibri", size=14, bold=True, color="000000")
+    # Fila 1: Banner corporativo limpio (Logo + Título + Grupo)
+    ws.row_dimensions[1].height = 38
+    ws.merge_cells("B1:I1")
+    ws["B1"] = "SUPERTIENDAS CAÑAVERAL S.A.S. — PREFACTURA DE OPERACIÓN LOGÍSTICA"
+    ws["B1"].font = Font(name="Calibri", size=13, bold=True, color="0F2942")
     ws["B1"].alignment = Alignment(horizontal="center", vertical="center")
 
-    ws.merge_cells("H1:I1")
-    ws["H1"] = nombre_hoja.replace("PRE-FACTURA ", "")
-    ws["H1"].font = Font(name="Calibri", size=11, bold=True, color="0F2942")
-    ws["H1"].alignment = Alignment(horizontal="center", vertical="center")
+    ws.merge_cells("J1:L1")
+    ws["J1"] = nombre_hoja.replace("PRE-FACTURA ", "")
+    ws["J1"].font = Font(name="Calibri", size=11, bold=True, color="1E4E79")
+    ws["J1"].alignment = Alignment(horizontal="center", vertical="center")
 
     if RUTA_LOGO_SERGEM and RUTA_LOGO_SERGEM.exists():
         try:
             img_top = XLImage(str(RUTA_LOGO_SERGEM))
-            img_top.height = 42
-            img_top.width = 115
+            img_top.height = 40
+            img_top.width = 112
             ws.add_image(img_top, "A1")
         except Exception:
             ws["A1"] = "SERGEM S.A.S."
@@ -1476,7 +1485,19 @@ def _escribir_hoja_v1(wb, nombre_hoja: str, filas_v1: list[dict], periodo_txt: s
         ws["A1"] = "SERGEM S.A.S."
         ws["A1"].font = Font(name="Calibri", size=11, bold=True, color="D32F2F")
 
-    # Fila 2: Encabezados de tabla
+    # Fila 2: Cintillo de metadatos
+    ws.row_dimensions[2].height = 22
+    ws.merge_cells("A2:L2")
+    ws["A2"] = (
+        f"PROVEEDOR: SERGEM MENSAJERÍA S.A.S. (NIT 900.561.833-1)   |   "
+        f"CORTE: {periodo_txt}   |   "
+        f"Generado: {ahora_colombia().strftime('%d/%m/%Y %I:%M %p')} (CO)"
+    )
+    ws["A2"].font = Font(name="Calibri", size=9.5, italic=True, color="334155")
+    ws["A2"].fill = fill_banner_sub
+    ws["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+
+    # Fila 3: Encabezados de tabla (12 columnas)
     es_pollos = "POLLOS" in nombre_hoja
     headers = [
         "FECHA DEL SERVICIO",
@@ -1490,28 +1511,33 @@ def _escribir_hoja_v1(wb, nombre_hoja: str, filas_v1: list[dict], periodo_txt: s
         "VR TOTAL",
         "OBSERVACIÓN CAÑAVERAL",
         "RESPUESTA SERGEM",
+        "ESTADO AUDITORÍA",
     ]
-    ws.row_dimensions[2].height = 22
+    ws.row_dimensions[3].height = 26
     for c_idx, h_txt in enumerate(headers, start=1):
-        cell = ws.cell(row=2, column=c_idx, value=h_txt)
-        cell.font = Font(name="Calibri", size=10, bold=True, color="000000")
-        cell.fill = fill_hdr
-        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell = ws.cell(row=3, column=c_idx, value=h_txt)
+        cell.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+        cell.fill = fill_audit_hdr if c_idx >= 10 else fill_navy
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         cell.border = border_cell
 
-    # Filas de datos (desde fila 3)
-    row_curr = 3
-    for item in filas_v1:
-        ws.cell(row=row_curr, column=1, value=item["FECHA DEL SERVICIO"]).alignment = Alignment(horizontal="right", vertical="center")
+    # Filas de datos (desde fila 4)
+    row_curr = 4
+    for idx_item, item in enumerate(filas_v1):
+        ws.row_dimensions[row_curr].height = 21
+        es_par = (idx_item % 2 == 1)
+
+        ws.cell(row=row_curr, column=1, value=item["FECHA DEL SERVICIO"]).alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
         ws.cell(row=row_curr, column=2, value=item["QUINCENA"]).alignment = Alignment(horizontal="center", vertical="center")
         ws.cell(row=row_curr, column=3, value=item["SEDE"]).alignment = Alignment(horizontal="left", vertical="center")
         ws.cell(row=row_curr, column=4, value=item["COLABORADOR"]).alignment = Alignment(horizontal="left", vertical="center")
         ws.cell(row=row_curr, column=5, value=item["TIPO DE SERVICIO"]).alignment = Alignment(horizontal="center", vertical="center")
         ws.cell(row=row_curr, column=6, value=item["DETALLE"]).alignment = Alignment(horizontal="center", vertical="center")
 
-        c_cant = ws.cell(row=row_curr, column=7, value=item["CANTIDAD"])
+        cant_val = float(item["CANTIDAD"])
+        c_cant = ws.cell(row=row_curr, column=7, value=int(cant_val) if cant_val.is_integer() else round(cant_val, 2))
         c_cant.alignment = Alignment(horizontal="center", vertical="center")
-        c_cant.number_format = "0.##"
+        c_cant.number_format = "#,##0" if cant_val.is_integer() else "#,##0.00"
 
         c_unit = ws.cell(row=row_curr, column=8, value=item["VR UNIDAD"])
         c_unit.alignment = Alignment(horizontal="right", vertical="center")
@@ -1520,72 +1546,65 @@ def _escribir_hoja_v1(wb, nombre_hoja: str, filas_v1: list[dict], periodo_txt: s
         c_tot = ws.cell(row=row_curr, column=9, value=f"=ROUND(G{row_curr}*H{row_curr},0)")
         c_tot.alignment = Alignment(horizontal="right", vertical="center")
         c_tot.number_format = '"$"#,##0'
-        c_tot.fill = fill_green
 
-        ws.cell(row=row_curr, column=10, value=item["OBSERVACIÓN CAÑAVERAL"]).alignment = Alignment(horizontal="left", vertical="center")
-        ws.cell(row=row_curr, column=11, value=item["RESPUESTA SERGEM"]).alignment = Alignment(horizontal="left", vertical="center")
+        ws.cell(row=row_curr, column=10, value=item["OBSERVACIÓN CAÑAVERAL"]).alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        ws.cell(row=row_curr, column=11, value=item["RESPUESTA SERGEM"]).alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
 
-        for c_i in range(1, 10):
-            ws.cell(row=row_curr, column=c_i).font = Font(name="Calibri", size=10)
-            ws.cell(row=row_curr, column=c_i).border = border_cell
-        for c_i in (10, 11):
-            ws.cell(row=row_curr, column=c_i).font = Font(name="Calibri", size=9)
+        est_val = str(item.get("ESTADO AUDITORÍA", "Pendiente"))
+        c_est = ws.cell(row=row_curr, column=12, value=est_val)
+        c_est.alignment = Alignment(horizontal="center", vertical="center")
+
+        for c_i in range(1, 13):
+            cell_i = ws.cell(row=row_curr, column=c_i)
+            cell_i.font = Font(name="Calibri", size=10, bold=(c_i == 9), color="0F2942" if c_i == 9 else "1A202C")
+            cell_i.border = border_cell
+            if es_par and c_i < 12:
+                cell_i.fill = fill_zebra
+
+        if est_val == "Autorizado":
+            c_est.fill = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid")
+            c_est.font = Font(name="Calibri", size=10, bold=True, color="166534")
+        elif est_val == "Con Observación":
+            c_est.fill = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
+            c_est.font = Font(name="Calibri", size=10, bold=True, color="991B1B")
+        elif est_val == "Ajustado":
+            c_est.fill = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+            c_est.font = Font(name="Calibri", size=10, bold=True, color="92400E")
+        else:
+            c_est.fill = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
+            c_est.font = Font(name="Calibri", size=10, bold=True, color="475569")
+
         row_curr += 1
 
     # Fila SUB-TOTAL
     sub_row = row_curr
+    ws.row_dimensions[sub_row].height = 24
     ws.merge_cells(f"A{sub_row}:H{sub_row}")
-    ws[f"A{sub_row}"] = "SUB-TOTAL"
-    ws[f"A{sub_row}"].font = Font(name="Calibri", size=11, bold=True, color="000000")
-    ws[f"A{sub_row}"].alignment = Alignment(horizontal="center", vertical="center")
+    ws[f"A{sub_row}"] = f"SUB-TOTAL {nombre_hoja.replace('PRE-FACTURA ', '')}"
+    ws[f"A{sub_row}"].font = Font(name="Calibri", size=11, bold=True, color="0F2942")
+    ws[f"A{sub_row}"].alignment = Alignment(horizontal="right", vertical="center", indent=1)
 
-    c_sub_val = ws.cell(row=sub_row, column=9, value=f"=SUM(I3:I{sub_row - 1})" if sub_row > 3 else 0)
-    c_sub_val.font = Font(name="Calibri", size=11, bold=True, color="000000")
+    c_sub_val = ws.cell(row=sub_row, column=9, value=f"=SUM(I4:I{sub_row - 1})" if sub_row > 4 else 0)
+    c_sub_val.font = Font(name="Calibri", size=11, bold=True, color="0F2942")
     c_sub_val.number_format = '"$"#,##0'
     c_sub_val.alignment = Alignment(horizontal="right", vertical="center")
 
-    for c_i in range(1, 10):
+    ws.merge_cells(f"J{sub_row}:L{sub_row}")
+    for c_i in range(1, 13):
         ws.cell(row=sub_row, column=c_i).fill = fill_sub
-        ws.cell(row=sub_row, column=c_i).border = border_cell
+        ws.cell(row=sub_row, column=c_i).border = border_total
 
-    # Pie de página oficial SERGEM
-    pie1 = sub_row + 1
-    pie2 = sub_row + 2
-    ws.row_dimensions[pie1].height = 20
-    ws.row_dimensions[pie2].height = 20
-    ws.merge_cells(f"A{pie1}:G{pie1}")
-    ws[f"A{pie1}"] = "PROVEEDOR: SERGEM MENSAJERIA SAS NIT 900.561.833-1"
-    ws[f"A{pie1}"].font = Font(name="Calibri", size=11, bold=True)
-    ws[f"A{pie1}"].alignment = Alignment(horizontal="left", vertical="center")
-
-    ws.merge_cells(f"A{pie2}:G{pie2}")
-    ws[f"A{pie2}"] = f"PRE-FACTURA: {periodo_txt}"
-    ws[f"A{pie2}"].font = Font(name="Calibri", size=11, bold=True)
-    ws[f"A{pie2}"].alignment = Alignment(horizontal="left", vertical="center")
-
-    ws.merge_cells(f"H{pie1}:I{pie2}")
-    if RUTA_LOGO_SERGEM and RUTA_LOGO_SERGEM.exists():
-        try:
-            img_bot = XLImage(str(RUTA_LOGO_SERGEM))
-            img_bot.height = 38
-            img_bot.width = 105
-            ws.add_image(img_bot, f"H{pie1}")
-        except Exception:
-            pass
-
-    for r_p in (pie1, pie2):
-        for c_p in range(1, 10):
-            ws.cell(row=r_p, column=c_p).border = border_cell
-
-    # Anchos de columna y congelamiento
-    anchos = [32, 18, 18, 32, 22, 26, 14, 15, 16, 26, 30]
+    # Anchos de columna, filtros y congelamiento
+    anchos = [36, 18, 20, 30, 22, 24, 13, 15, 16, 28, 30, 18]
     for idx, w in enumerate(anchos, start=1):
         ws.column_dimensions[get_column_letter(idx)].width = w
-    ws.freeze_panes = "A3"
+    if sub_row > 4:
+        ws.auto_filter.ref = f"A3:L{sub_row - 1}"
+    ws.freeze_panes = "A4"
 
 
 def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFrame, ocultar_nocturnas: bool = False) -> bytes:
-    """Genera el Excel oficial con las 7 pestañas de PREFACTURA SERGEM V1 + Respaldo Diario."""
+    """Genera el Excel oficial con las 7 pestañas corporativas por grupos + Respaldo Diario."""
     output = io.BytesIO()
     df_diario_exp = df_diario.copy()
     if ocultar_nocturnas and "Horas Nocturnas (7pm-6am)" in df_diario_exp.columns:
@@ -2464,8 +2483,8 @@ def render_tab_prefactura(modo_auditor=False):
         )
 
     st.caption(
-        "El Excel se exporta separado en las 7 pestañas oficiales (**OTROS, MAYORISTA BUGA, PALMIRA, TULUA, ZARZAL, ROLDANILLO y POLLOS**) "
-        "con desglose por concepto y fórmulas automáticas."
+        "El Excel se exporta con diseño corporativo en 7 pestañas (**OTROS, MAYORISTA BUGA, PALMIRA, TULUA, ZARZAL, ROLDANILLO y POLLOS**), "
+        "desglose por concepto, fórmulas automáticas y columna de **Estado Auditoría**."
     )
 
 
@@ -3058,7 +3077,7 @@ else:
 
         st.divider()
         st.info(
-            "⏱️ **Reglas vigentes:** Jornada base de **7.0 h productivas**, prefactura por grupos V1, "
+            "⏱️ **Reglas vigentes:** Jornada base de **7.0 h productivas**, prefactura corporativa por grupos, "
             "autorización masiva, resolución de cruces e **históricos protegidos**."
         )
         st.caption("Desarrollado por **Gestión Logik**")
