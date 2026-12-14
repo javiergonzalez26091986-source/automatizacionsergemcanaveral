@@ -15,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.20_prefactura_resumen_ejecutivo"
+SCHEMA_VERSION = "v3.21_logica_mayoristas_basico_y_domfest"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -821,6 +821,15 @@ def es_esquema_por_hora(sede: str, vehiculo: str) -> bool:
     return (str(sede).strip(), str(vehiculo).strip()) in obtener_set_esquemas_por_hora()
 
 
+def _es_tarifa_basico_mensual(obs_tarifa: str, vehiculo: str) -> bool:
+    """Detecta si el servicio se liquida como Básico Quincenal/Mensual fijo (ej. Palmira Mayorista, Moto Carguero)."""
+    txt = str(obs_tarifa or "").upper()
+    v = str(vehiculo or "").upper()
+    if "SHOPPER" in v:
+        return False
+    return ("BÁSICO" in txt or "BASICO" in txt) and ("4.226.361" in txt or "MENSUAL" in txt or "CARGUERO" in txt)
+
+
 def _solapamiento_minutos(ini1: datetime, fin1: datetime, ini2: datetime, fin2: datetime) -> float:
     inicio_max = max(ini1, ini2)
     fin_min = min(fin1, fin2)
@@ -1131,6 +1140,15 @@ def construir_tablas_nomina(df_registros: pd.DataFrame) -> tuple[pd.DataFrame, p
 
 
 def consolidar_desde_registros_aprobados() -> pd.DataFrame:
+    """
+    Reglas comerciales permanentes SERGEM - Cañaveral (v3.21):
+    - Por Hora (Pollos): Horas Netas * Valor Hora Base.
+    - Básico Quincenal/Mensual (Palmira Mayorista, Moto Carguero Palmitex): si labora >=10 días en quincena,
+      liquida 15 días de básico fijo + HE + Recargo Dom/Fest (si aplica).
+    - Vans Domingo a Domingo (Recargo Dom/Fest == 0): Cant. Días * Tarifa Día + HE * Valor HE.
+    - Motos y Shoppers (Recargo Dom/Fest > 0): TODOS los días laborados (incluyendo domingos/festivos)
+      * Tarifa Día + HE Ordinarias * Valor HE + Horas Dom/Fest * Tarifa Recargo Dom/Fest.
+    """
     df_reg = st.session_state.registros_diarios
     if df_reg.empty:
         return pd.DataFrame(columns=COLS_PREFACTURA)
@@ -1155,7 +1173,6 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
         cant_dias = len(dias_unicos)
 
         dias_df = len(grupo[grupo["Tipo Día"] == "Domingo / Festivo"])
-        dias_ord = cant_dias - dias_df
         horas_df = round(grupo[grupo["Tipo Día"] == "Domingo / Festivo"]["Horas Netas"].sum(), 2)
 
         match_p = df_pers[df_pers["Cédula"] == cedula]
@@ -1168,32 +1185,41 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
             t_df_dia = float(match_t.iloc[0]["Tarifa Fija Dom/Fest ($)"])
             t_df_hora = float(match_t.iloc[0]["Valor Hora Recargo Dom/Fest ($)"])
             t_hora_base = float(match_t.iloc[0].get("Valor Hora Base ($)", 0.0))
+            obs_tarifa = str(match_t.iloc[0].get("Observación_Prefactura", ""))
         else:
-            t_dia, t_he, t_df_dia, t_df_hora, t_hora_base = 173000.0, 25800.0, 0.0, 28900.0, 0.0
+            t_dia, t_he, t_df_dia, t_df_hora, t_hora_base, obs_tarifa = 173000.0, 25800.0, 0.0, 28900.0, 0.0, ""
+
+        es_basico = _es_tarifa_basico_mensual(obs_tarifa, vehiculo)
+        dias_a_cobrar = 15 if (es_basico and cant_dias >= 10) else cant_dias
 
         g_ord = grupo[grupo["Tipo Día"] != "Domingo / Festivo"]
         g_df = grupo[grupo["Tipo Día"] == "Domingo / Festivo"]
         bal_he_ord = round((g_ord["Horas Netas"] - jornada_base).sum(), 2) if not g_ord.empty else 0.0
         he_df_exceso = round((g_df["Horas Netas"] - jornada_base).clip(lower=0.0).sum(), 2) if not g_df.empty else 0.0
 
+        # Caso 1: Esquema 100% por hora (Pollos Villa Colombia)
         if t_dia == 0 and t_hora_base > 0:
             he_total = 0.0
             balance_he = 0.0
             horas_netas_total = round(grupo["Horas Netas"].sum(), 2)
             valor_total = int(round(horas_netas_total * t_hora_base))
+        # Caso 2: Vans Domingo a Domingo (sin recargo dominical aparte)
         elif t_df_dia == 0 and t_df_hora == 0:
             balance_he = round(bal_he_ord + he_df_exceso, 2)
             he_total = max(0.0, balance_he)
-            valor_total = int(round((cant_dias * t_dia) + (he_total * t_he)))
+            valor_total = int(round((dias_a_cobrar * t_dia) + (he_total * t_he)))
+        # Caso 3: Motos, Shoppers y Moto Carguero (todos los días laborados + recargo por hora Dom/Fest)
         else:
             balance_he = bal_he_ord
             he_total = max(0.0, balance_he)
             valor_total = int(
-                round((dias_ord * t_dia) + (dias_df * t_df_dia) + (he_total * t_he) + (horas_df * t_df_hora))
+                round((dias_a_cobrar * t_dia) + (dias_df * t_df_dia) + (he_total * t_he) + (horas_df * t_df_hora))
             )
 
         obs_fabian = ""
-        if balance_he < 0:
+        if es_basico and cant_dias >= 10:
+            resp_sergem = f"Liquidado por Básico Quincenal (15 días) + recargos/extras."
+        elif balance_he < 0:
             resp_sergem = f"Liquidado (faltante ordinario de {abs(balance_he):.2f}h compensado contra extras)."
         else:
             resp_sergem = f"Liquidado automáticamente desde marcaciones aprobadas (base {jornada_base:.1f}h)."
@@ -1221,7 +1247,7 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
                 "Vehículo": vehiculo,
                 "Vinculación": vinculacion,
                 "Días Trabajados": dias_str,
-                "Cant. Días": cant_dias,
+                "Cant. Días": dias_a_cobrar,
                 "Horas Extras": he_total,
                 "Días Dom/Fest": dias_df,
                 "Horas Dom/Fest": horas_df,
@@ -1238,13 +1264,17 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
 # 5. GENERADORES DE EXCEL OFICIALES (RESUMEN EJECUTIVO + PREFACTURA POR GRUPOS)
 # ==============================================================================
 def _clasificar_grupo_prefactura(sede: str) -> str:
-    """Clasifica cada sede en las 7 pestañas oficiales solicitadas por SERGEM."""
+    """
+    Clasificación estricta por grupo de facturación:
+    - Solo sedes Mayoristas exactas van a las pestañas MAYORISTA.
+    - Todo lo que sea Domicilios (ej. Buga Domicilios, Tuluá Domicilios) va a PRE-FACTURA OTROS.
+    """
     s = str(sede).strip().upper()
-    if "BUGA" in s:
+    if "BUGA MAYORISTA" in s:
         return "PRE-FACTURA MAYORISTA BUGA"
-    if "PALMIRA" in s:
+    if "PALMIRA MAYORISTA" in s:
         return "PRE-FACTURA MAYORISTA PALMIRA"
-    if "TULU" in s:
+    if "TULUÁ MAYORISTA" in s or "TULUA MAYORISTA" in s:
         return "PRE-FACTURA MAYORISTA TULUA"
     if "ZARZAL" in s:
         return "PRE-FACTURA ZARZAL"
@@ -1255,22 +1285,22 @@ def _clasificar_grupo_prefactura(sede: str) -> str:
     return "PRE-FACTURA OTROS"
 
 
-def _etiquetas_servicio_v1(vehiculo: str) -> tuple[str, str]:
+def _etiquetas_servicio_v1(vehiculo: str, es_basico: bool = False) -> tuple[str, str]:
     """Devuelve (TIPO DE SERVICIO, DETALLE valor día) según formato comercial SERGEM."""
     v = str(vehiculo).strip().lower()
     if "van" in v:
-        return "Van con Conductor", "Valor día Vehículo"
+        return "Van con Conductor", ("Básico Quincenal" if es_basico else "Valor día Vehículo")
     if "shopper" in v:
         return "Shopper Tiempo Completo", "Básico Shopper (Días)"
     if "carguero" in v:
-        return "Conductores Moto Carguero", "Valor día Moto Carguero"
+        return "Conductores Moto Carguero", ("Básico Quincenal" if es_basico else "Valor día Moto Carguero")
     return "Mensajero con Moto", "Valor día Moto"
 
 
 def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataFrame, df_tarifas: pd.DataFrame) -> list[dict]:
     """
     Convierte las líneas consolidadas de Prefactura en filas desglosadas por concepto
-    (Valor día, Horas Extras, Valor Hora Dominical/Festivo, Servicio Entrega de Pollos),
+    (Valor día / Básico Quincenal, Horas Extras, Valor Hora Dominical/Festivo, Servicio Entrega de Pollos),
     incluyendo Observación Cañaveral, Respuesta SERGEM y Estado Auditoría.
     """
     filas_v1 = []
@@ -1288,7 +1318,6 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
         ced = _limpiar_texto_id(row["Cédula"])
         mensajero = str(row["Mensajero"])
         vehiculo = str(row["Vehículo"])
-        tipo_serv, det_dia = _etiquetas_servicio_v1(vehiculo)
         obs_can = str(row.get("Observación Cañaveral (Fabián)", "") or "")
         resp_sg = str(row.get("Respuesta / Ajuste SERGEM", "") or "")
         est_aud = str(row.get("Estado Auditoría", "Pendiente") or "Pendiente")
@@ -1300,8 +1329,12 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
             t_df_dia = float(match_t.iloc[0]["Tarifa Fija Dom/Fest ($)"])
             t_df_hora = float(match_t.iloc[0]["Valor Hora Recargo Dom/Fest ($)"])
             t_hora_base = float(match_t.iloc[0].get("Valor Hora Base ($)", 0.0))
+            obs_tarifa = str(match_t.iloc[0].get("Observación_Prefactura", ""))
         else:
-            t_dia, t_he, t_df_dia, t_df_hora, t_hora_base = 173000.0, 25800.0, 0.0, 28900.0, 0.0
+            t_dia, t_he, t_df_dia, t_df_hora, t_hora_base, obs_tarifa = 173000.0, 25800.0, 0.0, 28900.0, 0.0, ""
+
+        es_basico = _es_tarifa_basico_mensual(obs_tarifa, vehiculo)
+        tipo_serv, det_dia = _etiquetas_servicio_v1(vehiculo, es_basico=es_basico)
 
         sub_d = pd.DataFrame()
         if not df_d.empty:
@@ -1334,8 +1367,6 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
             continue
 
         cant_dias = int(row["Cant. Días"])
-        dias_df = int(row["Días Dom/Fest"])
-        dias_ord = cant_dias - dias_df
         he_tot = round(float(row["Horas Extras"]), 2)
         h_df_tot = round(float(row["Horas Dom/Fest"]), 2)
 
@@ -1369,22 +1400,17 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
                     "RESPUESTA SERGEM": "",
                     "ESTADO AUDITORÍA": est_aud,
                 })
-        # Caso 3: Tarifa diaria ordinaria + recargo Dom/Fest por hora
+        # Caso 3: Motos, Shoppers y Moto Carguero (todos los días laborados + recargo Dom/Fest por hora)
         else:
-            if dias_ord > 0:
-                if not sub_d.empty:
-                    d_ord_list = sorted(sub_d[sub_d["Tipo Día"] != "Domingo / Festivo"]["Día"].unique().tolist())
-                    f_ord = f"{','.join(str(x) for x in d_ord_list)} de {mes_largo} de {anio}" if d_ord_list else fecha_servicio_gral
-                else:
-                    f_ord = fecha_servicio_gral
+            if cant_dias > 0:
                 filas_v1.append({
-                    "FECHA DEL SERVICIO": f_ord,
+                    "FECHA DEL SERVICIO": fecha_servicio_gral,
                     "QUINCENA": q_larga,
                     "SEDE": sede,
                     "COLABORADOR": mensajero,
                     "TIPO DE SERVICIO": tipo_serv,
                     "DETALLE": det_dia,
-                    "CANTIDAD": dias_ord,
+                    "CANTIDAD": cant_dias,
                     "VR UNIDAD": t_dia,
                     "OBSERVACIÓN CAÑAVERAL": obs_can,
                     "RESPUESTA SERGEM": resp_sg,
@@ -1461,7 +1487,7 @@ def _escribir_hoja_v1(wb, nombre_hoja: str, filas_v1: list[dict], periodo_txt: s
     fill_zebra = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
     fill_sub = PatternFill(start_color="EBF8FF", end_color="EBF8FF", fill_type="solid")
 
-    # Fila 1: Banner corporativo limpio (Logo + Título + Grupo)
+    # Fila 1: Banner corporativo limpio
     ws.row_dimensions[1].height = 38
     ws.merge_cells("B1:I1")
     ws["B1"] = "SUPERTIENDAS CAÑAVERAL S.A.S. — PREFACTURA DE OPERACIÓN LOGÍSTICA"
@@ -1595,7 +1621,6 @@ def _escribir_hoja_v1(wb, nombre_hoja: str, filas_v1: list[dict], periodo_txt: s
         ws.cell(row=sub_row, column=c_i).fill = fill_sub
         ws.cell(row=sub_row, column=c_i).border = border_total
 
-    # Anchos de columna, filtros y congelamiento
     anchos = [36, 18, 20, 30, 22, 24, 13, 15, 16, 28, 30, 18]
     for idx, w in enumerate(anchos, start=1):
         ws.column_dimensions[get_column_letter(idx)].width = w
@@ -1626,7 +1651,6 @@ def _escribir_hoja_resumen_ejecutivo(
     fill_zebra = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
     fill_sub = PatternFill(start_color="EBF8FF", end_color="EBF8FF", fill_type="solid")
 
-    # Fila 1: Banner corporativo
     ws.row_dimensions[1].height = 40
     ws.merge_cells("B1:E1")
     ws["B1"] = "RESUMEN EJECUTIVO DE PREFACTURACIÓN — SUPERTIENDAS CAÑAVERAL S.A.S."
@@ -1646,7 +1670,6 @@ def _escribir_hoja_resumen_ejecutivo(
         ws["A1"] = "SERGEM S.A.S."
         ws["A1"].font = Font(name="Calibri", size=11, bold=True, color="D32F2F")
 
-    # Fila 2: Metadatos
     ws.row_dimensions[2].height = 22
     ws.merge_cells("A2:E2")
     ws["A2"] = (
@@ -1657,7 +1680,6 @@ def _escribir_hoja_resumen_ejecutivo(
     ws["A2"].fill = fill_banner_sub
     ws["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
 
-    # Tabla 1: Consolidado por Grupo / Sede
     ws.row_dimensions[4].height = 24
     ws.merge_cells("A4:E4")
     ws["A4"] = "1. CONSOLIDADO GENERAL POR GRUPO DE FACTURACIÓN"
@@ -1706,7 +1728,6 @@ def _escribir_hoja_resumen_ejecutivo(
             if idx_g % 2 == 1:
                 cell_i.fill = fill_zebra
 
-    # Fila TOTAL GENERAL
     ws.row_dimensions[tot_r].height = 26
     ws.cell(row=tot_r, column=1, value="TOTAL GENERAL PREFACTURA").alignment = Alignment(horizontal="left", vertical="center")
     c_t_lin = ws.cell(row=tot_r, column=2, value=f"=SUM(B{start_r}:B{tot_r - 1})")
@@ -1731,7 +1752,6 @@ def _escribir_hoja_resumen_ejecutivo(
         c.fill = fill_sub
         c.border = border_total
 
-    # Tabla 2: Resumen por Estado de Auditoría
     aud_title_r = tot_r + 2
     ws.row_dimensions[aud_title_r].height = 24
     ws.merge_cells(f"A{aud_title_r}:E{aud_title_r}")
@@ -1819,7 +1839,6 @@ def _escribir_hoja_resumen_ejecutivo(
         c.fill = fill_sub
         c.border = border_total
 
-    # Gráfico de barras ejecutivo al lado derecho (desde G4)
     if len(resumen_grupos) > 0:
         chart = BarChart()
         chart.type = "col"
@@ -1888,10 +1907,7 @@ def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFram
                 "sub_row": sub_row,
             })
 
-        # Pestaña RESUMEN_EJECUTIVO al inicio del libro (index=0)
         _escribir_hoja_resumen_ejecutivo(wb, resumen_grupos, df_prefactura, periodo_txt)
-
-        # Respaldo diario para auditoría al final
         df_diario_exp.to_excel(writer, index=False, sheet_name="Respaldo_Auditoria_Diaria", startrow=2)
 
     return output.getvalue()
@@ -3162,8 +3178,9 @@ def render_tab_tarifas():
         )
     with c_j2:
         st.caption(
-            "Soporta 3 esquemas automáticos: **(1)** Tarifa diaria + recargo Dom/Fest por hora (Moto, Shopper, Moto Carguero), "
-            "**(2)** Tarifa Domingo a Domingo sin recargo aparte (Vans), y **(3)** Esquema 100% por hora (Pollos Villa Colombia)."
+            "Soporta 4 esquemas automáticos: **(1)** Tarifa diaria + recargo Dom/Fest por hora (Moto, Shopper), "
+            "**(2)** Básico Quincenal/Mensual (Palmira Mayorista, Moto Carguero), "
+            "**(3)** Tarifa Domingo a Domingo sin recargo aparte (Vans), y **(4)** Esquema 100% por hora (Pollos Villa Colombia)."
         )
 
     ed_ver = st.session_state.get("ed_ver", 0)
@@ -3328,8 +3345,8 @@ else:
 
         st.divider()
         st.info(
-            "⏱️ **Reglas vigentes:** Jornada base de **7.0 h productivas**, resumen ejecutivo y grupos, "
-            "autorización masiva, resolución de cruces e **históricos protegidos**."
+            "⏱️ **Reglas vigentes:** Jornada base de **7.0 h productivas**, días completos + recargo Dom/Fest, "
+            "básico quincenal automático, separación estricta de Mayoristas e **históricos protegidos**."
         )
         st.caption("Desarrollado por **Gestión Logik**")
 
