@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
 import streamlit as st
+from openpyxl.chart import BarChart, Reference
 from openpyxl.drawing.image import Image as XLImage
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
@@ -14,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.19_prefactura_corporativa_grupos"
+SCHEMA_VERSION = "v3.20_prefactura_resumen_ejecutivo"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -390,7 +391,7 @@ def render_encabezado_corporativo(mostrar_badges: bool = True):
         badges_html = (
             '<div>'
             '<span class="badge-pill">⏱️ Jornada 7h Productivas</span>'
-            '<span class="badge-pill">📊 Prefactura por Grupos</span>'
+            '<span class="badge-pill">📊 Resumen Ejecutivo + Grupos</span>'
             '<span class="badge-pill">🛡️ Históricos Protegidos</span>'
             '<span class="badge-pill">💼 Nómina Total + Detalle</span>'
             '</div>'
@@ -1234,7 +1235,7 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
 
 
 # ==============================================================================
-# 5. GENERADORES DE EXCEL OFICIALES (PREFACTURA CORPORATIVA POR GRUPOS)
+# 5. GENERADORES DE EXCEL OFICIALES (RESUMEN EJECUTIVO + PREFACTURA POR GRUPOS)
 # ==============================================================================
 def _clasificar_grupo_prefactura(sede: str) -> str:
     """Clasifica cada sede en las 7 pestañas oficiales solicitadas por SERGEM."""
@@ -1444,8 +1445,8 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
     return filas_v1
 
 
-def _escribir_hoja_v1(wb, nombre_hoja: str, filas_v1: list[dict], periodo_txt: str):
-    """Construye una pestaña ejecutiva corporativa SERGEM con 12 columnas (incluye Estado Auditoría)."""
+def _escribir_hoja_v1(wb, nombre_hoja: str, filas_v1: list[dict], periodo_txt: str) -> int:
+    """Construye una pestaña ejecutiva corporativa SERGEM con 12 columnas y retorna la fila SUB-TOTAL."""
     ws = wb.create_sheet(title=nombre_hoja)
     ws.views.sheetView[0].showGridLines = True
 
@@ -1601,10 +1602,249 @@ def _escribir_hoja_v1(wb, nombre_hoja: str, filas_v1: list[dict], periodo_txt: s
     if sub_row > 4:
         ws.auto_filter.ref = f"A3:L{sub_row - 1}"
     ws.freeze_panes = "A4"
+    return sub_row
+
+
+def _escribir_hoja_resumen_ejecutivo(
+    wb,
+    resumen_grupos: list[dict],
+    df_prefactura: pd.DataFrame,
+    periodo_txt: str,
+):
+    """Crea la pestaña RESUMEN_EJECUTIVO como primera hoja del libro con fórmulas vivas y gráfico."""
+    ws = wb.create_sheet(title="RESUMEN_EJECUTIVO", index=0)
+    ws.views.sheetView[0].showGridLines = True
+
+    thin_gray = Side(style="thin", color="CBD5E0")
+    med_navy = Side(style="medium", color="0F2942")
+    border_cell = Border(left=thin_gray, right=thin_gray, top=thin_gray, bottom=thin_gray)
+    border_total = Border(left=thin_gray, right=thin_gray, top=med_navy, bottom=med_navy)
+
+    fill_navy = PatternFill(start_color="0F2942", end_color="0F2942", fill_type="solid")
+    fill_blue = PatternFill(start_color="1E4E79", end_color="1E4E79", fill_type="solid")
+    fill_banner_sub = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
+    fill_zebra = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    fill_sub = PatternFill(start_color="EBF8FF", end_color="EBF8FF", fill_type="solid")
+
+    # Fila 1: Banner corporativo
+    ws.row_dimensions[1].height = 40
+    ws.merge_cells("B1:E1")
+    ws["B1"] = "RESUMEN EJECUTIVO DE PREFACTURACIÓN — SUPERTIENDAS CAÑAVERAL S.A.S."
+    ws["B1"].font = Font(name="Calibri", size=13, bold=True, color="0F2942")
+    ws["B1"].alignment = Alignment(horizontal="center", vertical="center")
+
+    if RUTA_LOGO_SERGEM and RUTA_LOGO_SERGEM.exists():
+        try:
+            img_top = XLImage(str(RUTA_LOGO_SERGEM))
+            img_top.height = 40
+            img_top.width = 112
+            ws.add_image(img_top, "A1")
+        except Exception:
+            ws["A1"] = "SERGEM S.A.S."
+            ws["A1"].font = Font(name="Calibri", size=11, bold=True, color="D32F2F")
+    else:
+        ws["A1"] = "SERGEM S.A.S."
+        ws["A1"].font = Font(name="Calibri", size=11, bold=True, color="D32F2F")
+
+    # Fila 2: Metadatos
+    ws.row_dimensions[2].height = 22
+    ws.merge_cells("A2:E2")
+    ws["A2"] = (
+        f"PROVEEDOR: SERGEM MENSAJERÍA S.A.S. (NIT 900.561.833-1)  |  "
+        f"CORTE: {periodo_txt}  |  Generado: {ahora_colombia().strftime('%d/%m/%Y %I:%M %p')} (CO)"
+    )
+    ws["A2"].font = Font(name="Calibri", size=9.5, italic=True, color="334155")
+    ws["A2"].fill = fill_banner_sub
+    ws["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+
+    # Tabla 1: Consolidado por Grupo / Sede
+    ws.row_dimensions[4].height = 24
+    ws.merge_cells("A4:E4")
+    ws["A4"] = "1. CONSOLIDADO GENERAL POR GRUPO DE FACTURACIÓN"
+    ws["A4"].font = Font(name="Calibri", size=11, bold=True, color="0F2942")
+    ws["A4"].alignment = Alignment(horizontal="left", vertical="center")
+
+    headers_g = ["GRUPO / PESTAÑA", "CONCEPTOS", "COLABORADORES", "SUB-TOTAL ($)", "% PARTICIPACIÓN"]
+    ws.row_dimensions[5].height = 25
+    for c_idx, h_txt in enumerate(headers_g, start=1):
+        c = ws.cell(row=5, column=c_idx, value=h_txt)
+        c.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+        c.fill = fill_navy
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = border_cell
+
+    start_r = 6
+    tot_r = start_r + len(resumen_grupos)
+
+    for idx_g, g in enumerate(resumen_grupos):
+        r = start_r + idx_g
+        ws.row_dimensions[r].height = 22
+        nombre_hoja = g["hoja"]
+        sub_row_hoja = g["sub_row"]
+
+        ws.cell(row=r, column=1, value=nombre_hoja.replace("PRE-FACTURA ", "")).alignment = Alignment(horizontal="left", vertical="center")
+        c_lin = ws.cell(row=r, column=2, value=g["lineas"])
+        c_lin.alignment = Alignment(horizontal="center", vertical="center")
+        c_lin.number_format = "#,##0"
+
+        c_col = ws.cell(row=r, column=3, value=g["colaboradores"])
+        c_col.alignment = Alignment(horizontal="center", vertical="center")
+        c_col.number_format = "#,##0"
+
+        c_val = ws.cell(row=r, column=4, value=f"='{nombre_hoja}'!I{sub_row_hoja}")
+        c_val.alignment = Alignment(horizontal="right", vertical="center")
+        c_val.number_format = '"$"#,##0'
+
+        c_pct = ws.cell(row=r, column=5, value=f"=IF($D${tot_r}>0, D{r}/$D${tot_r}, 0)")
+        c_pct.alignment = Alignment(horizontal="center", vertical="center")
+        c_pct.number_format = "0.0%"
+
+        for c_i in range(1, 6):
+            cell_i = ws.cell(row=r, column=c_i)
+            cell_i.font = Font(name="Calibri", size=10, bold=(c_i == 4), color="0F2942" if c_i == 4 else "1A202C")
+            cell_i.border = border_cell
+            if idx_g % 2 == 1:
+                cell_i.fill = fill_zebra
+
+    # Fila TOTAL GENERAL
+    ws.row_dimensions[tot_r].height = 26
+    ws.cell(row=tot_r, column=1, value="TOTAL GENERAL PREFACTURA").alignment = Alignment(horizontal="left", vertical="center")
+    c_t_lin = ws.cell(row=tot_r, column=2, value=f"=SUM(B{start_r}:B{tot_r - 1})")
+    c_t_lin.alignment = Alignment(horizontal="center", vertical="center")
+    c_t_lin.number_format = "#,##0"
+
+    c_t_col = ws.cell(row=tot_r, column=3, value=int(df_prefactura["Cédula"].nunique()) if not df_prefactura.empty else 0)
+    c_t_col.alignment = Alignment(horizontal="center", vertical="center")
+    c_t_col.number_format = "#,##0"
+
+    c_t_val = ws.cell(row=tot_r, column=4, value=f"=SUM(D{start_r}:D{tot_r - 1})")
+    c_t_val.alignment = Alignment(horizontal="right", vertical="center")
+    c_t_val.number_format = '"$"#,##0'
+
+    c_t_pct = ws.cell(row=tot_r, column=5, value=f"=SUM(E{start_r}:E{tot_r - 1})")
+    c_t_pct.alignment = Alignment(horizontal="center", vertical="center")
+    c_t_pct.number_format = "0.0%"
+
+    for c_i in range(1, 6):
+        c = ws.cell(row=tot_r, column=c_i)
+        c.font = Font(name="Calibri", size=11, bold=True, color="0F2942")
+        c.fill = fill_sub
+        c.border = border_total
+
+    # Tabla 2: Resumen por Estado de Auditoría
+    aud_title_r = tot_r + 2
+    ws.row_dimensions[aud_title_r].height = 24
+    ws.merge_cells(f"A{aud_title_r}:E{aud_title_r}")
+    ws[f"A{aud_title_r}"] = "2. ESTADO DE AUDITORÍA Y AUTORIZACIÓN"
+    ws[f"A{aud_title_r}"].font = Font(name="Calibri", size=11, bold=True, color="0F2942")
+    ws[f"A{aud_title_r}"].alignment = Alignment(horizontal="left", vertical="center")
+
+    aud_hdr_r = aud_title_r + 1
+    ws.row_dimensions[aud_hdr_r].height = 24
+    headers_a = ["ESTADO AUDITORÍA", "ÍTEMS", "", "VALOR LIQUIDADO ($)", "% DEL TOTAL"]
+    ws.merge_cells(f"B{aud_hdr_r}:C{aud_hdr_r}")
+    for c_idx, h_txt in enumerate(headers_a, start=1):
+        if c_idx == 3:
+            continue
+        c = ws.cell(row=aud_hdr_r, column=c_idx, value=h_txt)
+        c.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+        c.fill = fill_blue
+        c.alignment = Alignment(horizontal="center", vertical="center")
+        c.border = border_cell
+    ws.cell(row=aud_hdr_r, column=3).border = border_cell
+    ws.cell(row=aud_hdr_r, column=3).fill = fill_blue
+
+    estados_orden = ["Autorizado", "Ajustado", "Con Observación", "Pendiente"]
+    colores_est = {
+        "Autorizado": ("DCFCE7", "166534"),
+        "Ajustado": ("FEF3C7", "92400E"),
+        "Con Observación": ("FEE2E2", "991B1B"),
+        "Pendiente": ("F1F5F9", "475569"),
+    }
+
+    aud_start_r = aud_hdr_r + 1
+    aud_tot_r = aud_start_r + len(estados_orden)
+
+    for idx_e, est in enumerate(estados_orden):
+        r = aud_start_r + idx_e
+        ws.row_dimensions[r].height = 21
+        if not df_prefactura.empty:
+            sub_e = df_prefactura[df_prefactura["Estado Auditoría"] == est]
+            cant_e = len(sub_e)
+            val_e = int(sub_e["Valor Liquidado ($)"].sum())
+        else:
+            cant_e, val_e = 0, 0
+
+        ws.merge_cells(f"B{r}:C{r}")
+        c_est = ws.cell(row=r, column=1, value=est)
+        bg_c, fg_c = colores_est[est]
+        c_est.fill = PatternFill(start_color=bg_c, end_color=bg_c, fill_type="solid")
+        c_est.font = Font(name="Calibri", size=10, bold=True, color=fg_c)
+        c_est.alignment = Alignment(horizontal="center", vertical="center")
+        c_est.border = border_cell
+
+        c_cnt = ws.cell(row=r, column=2, value=cant_e)
+        c_cnt.alignment = Alignment(horizontal="center", vertical="center")
+        c_cnt.number_format = "#,##0"
+        c_cnt.font = Font(name="Calibri", size=10)
+        c_cnt.border = border_cell
+        ws.cell(row=r, column=3).border = border_cell
+
+        c_v = ws.cell(row=r, column=4, value=val_e)
+        c_v.alignment = Alignment(horizontal="right", vertical="center")
+        c_v.number_format = '"$"#,##0'
+        c_v.font = Font(name="Calibri", size=10, bold=True, color="0F2942")
+        c_v.border = border_cell
+
+        c_p = ws.cell(row=r, column=5, value=f"=IF($D${aud_tot_r}>0, D{r}/$D${aud_tot_r}, 0)")
+        c_p.alignment = Alignment(horizontal="center", vertical="center")
+        c_p.number_format = "0.0%"
+        c_p.font = Font(name="Calibri", size=10)
+        c_p.border = border_cell
+
+    ws.row_dimensions[aud_tot_r].height = 24
+    ws.merge_cells(f"B{aud_tot_r}:C{aud_tot_r}")
+    ws.cell(row=aud_tot_r, column=1, value="TOTAL AUDITORÍA").alignment = Alignment(horizontal="left", vertical="center")
+    ws.cell(row=aud_tot_r, column=2, value=f"=SUM(B{aud_start_r}:B{aud_tot_r - 1})").alignment = Alignment(horizontal="center", vertical="center")
+    c_av = ws.cell(row=aud_tot_r, column=4, value=f"=SUM(D{aud_start_r}:D{aud_tot_r - 1})")
+    c_av.alignment = Alignment(horizontal="right", vertical="center")
+    c_av.number_format = '"$"#,##0'
+    c_ap = ws.cell(row=aud_tot_r, column=5, value=f"=SUM(E{aud_start_r}:E{aud_tot_r - 1})")
+    c_ap.alignment = Alignment(horizontal="center", vertical="center")
+    c_ap.number_format = "0.0%"
+
+    for c_i in range(1, 6):
+        c = ws.cell(row=aud_tot_r, column=c_i)
+        c.font = Font(name="Calibri", size=10.5, bold=True, color="0F2942")
+        c.fill = fill_sub
+        c.border = border_total
+
+    # Gráfico de barras ejecutivo al lado derecho (desde G4)
+    if len(resumen_grupos) > 0:
+        chart = BarChart()
+        chart.type = "col"
+        chart.style = 10
+        chart.title = "Prefacturación por Grupo ($ COP)"
+        chart.y_axis.title = "Valor ($)"
+        chart.x_axis.title = "Grupo"
+        data_ref = Reference(ws, min_col=4, min_row=5, max_row=tot_r - 1)
+        cats_ref = Reference(ws, min_col=1, min_row=6, max_row=tot_r - 1)
+        chart.add_data(data_ref, titles_from_data=True)
+        chart.set_categories(cats_ref)
+        chart.legend = None
+        chart.width = 17
+        chart.height = 11.5
+        if chart.series:
+            chart.series[0].graphicalProperties.solidFill = "1E4E79"
+        ws.add_chart(chart, "G4")
+
+    for idx, w in enumerate([30, 14, 16, 20, 18], start=1):
+        ws.column_dimensions[get_column_letter(idx)].width = w
+    ws.freeze_panes = "A4"
 
 
 def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFrame, ocultar_nocturnas: bool = False) -> bytes:
-    """Genera el Excel oficial con las 7 pestañas corporativas por grupos + Respaldo Diario."""
+    """Genera el Excel oficial con RESUMEN_EJECUTIVO + 7 pestañas por grupos + Respaldo Diario."""
     output = io.BytesIO()
     df_diario_exp = df_diario.copy()
     if ocultar_nocturnas and "Horas Nocturnas (7pm-6am)" in df_diario_exp.columns:
@@ -1632,15 +1872,26 @@ def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFram
 
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         wb = writer.book
+        resumen_grupos = []
+
         for nombre_hoja in orden_pestanas:
             if not df_work.empty:
                 df_sub = df_work[df_work["_Grupo_Hoja"] == nombre_hoja].drop(columns=["_Grupo_Hoja"])
             else:
                 df_sub = pd.DataFrame(columns=df_prefactura.columns)
             filas_v1 = _desglosar_filas_formato_v1(df_sub, df_diario, df_tarifas)
-            _escribir_hoja_v1(wb, nombre_hoja, filas_v1, periodo_txt)
+            sub_row = _escribir_hoja_v1(wb, nombre_hoja, filas_v1, periodo_txt)
+            resumen_grupos.append({
+                "hoja": nombre_hoja,
+                "lineas": len(filas_v1),
+                "colaboradores": int(df_sub["Cédula"].nunique()) if not df_sub.empty else 0,
+                "sub_row": sub_row,
+            })
 
-        # Respaldo diario para auditoría
+        # Pestaña RESUMEN_EJECUTIVO al inicio del libro (index=0)
+        _escribir_hoja_resumen_ejecutivo(wb, resumen_grupos, df_prefactura, periodo_txt)
+
+        # Respaldo diario para auditoría al final
         df_diario_exp.to_excel(writer, index=False, sheet_name="Respaldo_Auditoria_Diaria", startrow=2)
 
     return output.getvalue()
@@ -2474,7 +2725,7 @@ def render_tab_prefactura(modo_auditor=False):
             df_view_clean, st.session_state.registros_diarios, ocultar_nocturnas=modo_auditor
         )
         st.download_button(
-            label="📥 Descargar Excel por Grupos (.xlsx)",
+            label="📥 Descargar Excel Ejecutivo (.xlsx)",
             data=excel_bytes,
             file_name=f"PREFACTURA_SERGEM_CANAVERAL_{hoy_colombia().strftime('%Y%m%d')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -2483,8 +2734,8 @@ def render_tab_prefactura(modo_auditor=False):
         )
 
     st.caption(
-        "El Excel se exporta con diseño corporativo en 7 pestañas (**OTROS, MAYORISTA BUGA, PALMIRA, TULUA, ZARZAL, ROLDANILLO y POLLOS**), "
-        "desglose por concepto, fórmulas automáticas y columna de **Estado Auditoría**."
+        "El Excel incluye **RESUMEN_EJECUTIVO** (totales con fórmulas vivas, estado de auditoría y gráfico) "
+        "+ las 7 pestañas corporativas por grupo + **Respaldo_Auditoria_Diaria**."
     )
 
 
@@ -3077,7 +3328,7 @@ else:
 
         st.divider()
         st.info(
-            "⏱️ **Reglas vigentes:** Jornada base de **7.0 h productivas**, prefactura corporativa por grupos, "
+            "⏱️ **Reglas vigentes:** Jornada base de **7.0 h productivas**, resumen ejecutivo y grupos, "
             "autorización masiva, resolución de cruces e **históricos protegidos**."
         )
         st.caption("Desarrollado por **Gestión Logik**")
@@ -3094,7 +3345,7 @@ else:
 
     elif rol_actual == "admin_sergem":
         render_barra_usuario_y_acciones(
-            f'🔐 <b>Panel Administración SERGEM ({st.session_state.auth["nombre"]})</b> — Control total de prefacturación por grupos, nómina interna (total + detalle), validación en sitio y tarifas.',
+            f'🔐 <b>Panel Administración SERGEM ({st.session_state.auth["nombre"]})</b> — Control total de prefacturación ejecutiva por grupos, nómina interna (total + detalle), validación en sitio y tarifas.',
             key_prefix="admin_sergem",
         )
         render_kpis_gerenciales()
@@ -3124,7 +3375,7 @@ else:
 
     elif rol_actual == "auditor_canaveral":
         render_barra_usuario_y_acciones(
-            f'👨‍💼 <b>Auditoría Cañaveral ({st.session_state.auth["nombre"]})</b> — Revisión quincenal, glosas en columnas paralelas y descarga oficial por grupos.',
+            f'👨‍💼 <b>Auditoría Cañaveral ({st.session_state.auth["nombre"]})</b> — Revisión quincenal, glosas en columnas paralelas y descarga ejecutiva por grupos.',
             key_prefix="aud_canaveral",
         )
         render_kpis_gerenciales()
