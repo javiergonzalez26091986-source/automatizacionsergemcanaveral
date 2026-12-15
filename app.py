@@ -15,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.21_logica_mayoristas_basico_y_domfest"
+SCHEMA_VERSION = "v3.22_turno_derecho_y_fix_nocturnas"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -408,7 +408,7 @@ def render_encabezado_corporativo(mostrar_badges: bool = True):
         f'<div class="corp-logo-box">{html_logo_der}</div>'
         '</div>'
         '<div class="corp-sub-banner">'
-        '<p>Marcación diaria con almuerzo real, prefacturación corporativa por grupos, alertas gestionables y nómina totalizada y al detalle.</p>'
+        '<p>Marcación diaria con almuerzo real o turno derecho, prefacturación corporativa por grupos y nómina totalizada y al detalle.</p>'
         f'{badges_html}'
         '</div>'
         '</div>'
@@ -822,7 +822,6 @@ def es_esquema_por_hora(sede: str, vehiculo: str) -> bool:
 
 
 def _es_tarifa_basico_mensual(obs_tarifa: str, vehiculo: str) -> bool:
-    """Detecta si el servicio se liquida como Básico Quincenal/Mensual fijo (ej. Palmira Mayorista, Moto Carguero)."""
     txt = str(obs_tarifa or "").upper()
     v = str(vehiculo or "").upper()
     if "SHOPPER" in v:
@@ -841,11 +840,17 @@ def _solapamiento_minutos(ini1: datetime, fin1: datetime, ini2: datetime, fin2: 
 def _calcular_horas_nocturnas(
     fecha_op: date,
     dt_ing: datetime,
-    dt_sal_alm: datetime,
-    dt_reg_alm: datetime,
+    dt_sal_alm: datetime | None,
+    dt_reg_alm: datetime | None,
     dt_sal: datetime,
+    sin_almuerzo: bool = False,
 ) -> float:
-    tramos_trabajo = [(dt_ing, dt_sal_alm), (dt_reg_alm, dt_sal)]
+    """Calcula horas nocturnas (7pm–6am) evitando falsos positivos cuando el turno es derecho (sin almuerzo)."""
+    if sin_almuerzo or dt_sal_alm is None or dt_reg_alm is None or dt_sal_alm == dt_reg_alm:
+        tramos_trabajo = [(dt_ing, dt_sal)]
+    else:
+        tramos_trabajo = [(dt_ing, dt_sal_alm), (dt_reg_alm, dt_sal)]
+
     ventanas_nocturnas = [
         (datetime.combine(fecha_op - timedelta(days=1), time(19, 0)), datetime.combine(fecha_op, time(6, 0))),
         (datetime.combine(fecha_op, time(19, 0)), datetime.combine(fecha_op + timedelta(days=1), time(6, 0))),
@@ -866,21 +871,29 @@ def calcular_jornada_automatica(
     h_salida: time,
     jornada_base: float = 7.0,
     por_hora: bool = False,
+    sin_almuerzo: bool = False,
 ) -> dict:
     dt_ing = datetime.combine(fecha_op, h_ingreso)
-    dt_sal_alm = datetime.combine(fecha_op, h_sal_almuerzo)
-    dt_reg_alm = datetime.combine(fecha_op, h_reg_almuerzo)
     dt_sal = datetime.combine(fecha_op, h_salida)
-
     if dt_sal < dt_ing:
         dt_sal += timedelta(days=1)
-    if dt_reg_alm < dt_sal_alm:
-        dt_reg_alm += timedelta(days=1)
-    if dt_sal_alm < dt_ing:
-        dt_sal_alm += timedelta(days=1)
-        dt_reg_alm += timedelta(days=1)
 
-    min_almuerzo = max(0.0, (dt_reg_alm - dt_sal_alm).total_seconds() / 60.0)
+    es_turno_derecho = sin_almuerzo or (h_sal_almuerzo == h_reg_almuerzo)
+
+    if es_turno_derecho:
+        dt_sal_alm = None
+        dt_reg_alm = None
+        min_almuerzo = 0.0
+    else:
+        dt_sal_alm = datetime.combine(fecha_op, h_sal_almuerzo)
+        dt_reg_alm = datetime.combine(fecha_op, h_reg_almuerzo)
+        if dt_reg_alm < dt_sal_alm:
+            dt_reg_alm += timedelta(days=1)
+        if dt_sal_alm < dt_ing:
+            dt_sal_alm += timedelta(days=1)
+            dt_reg_alm += timedelta(days=1)
+        min_almuerzo = max(0.0, (dt_reg_alm - dt_sal_alm).total_seconds() / 60.0)
+
     min_brutos = max(0.0, (dt_sal - dt_ing).total_seconds() / 60.0)
     horas_netas = round(max(0.0, (min_brutos - min_almuerzo) / 60.0), 2)
 
@@ -898,13 +911,16 @@ def calcular_jornada_automatica(
         horas_extras = round(horas_netas - jornada_base, 2)
         horas_recargo_df = 0.0
 
-    horas_nocturnas = _calcular_horas_nocturnas(fecha_op, dt_ing, dt_sal_alm, dt_reg_alm, dt_sal)
+    horas_nocturnas = _calcular_horas_nocturnas(
+        fecha_op, dt_ing, dt_sal_alm, dt_reg_alm, dt_sal, sin_almuerzo=es_turno_derecho
+    )
 
     return {
         "dia_semana": dia_semana,
         "tipo_dia": tipo_dia,
         "es_dom_fest": es_dom_fest,
         "por_hora": por_hora,
+        "sin_almuerzo": es_turno_derecho,
         "min_almuerzo": int(round(min_almuerzo)),
         "horas_netas": horas_netas,
         "horas_extras": horas_extras,
@@ -1140,15 +1156,6 @@ def construir_tablas_nomina(df_registros: pd.DataFrame) -> tuple[pd.DataFrame, p
 
 
 def consolidar_desde_registros_aprobados() -> pd.DataFrame:
-    """
-    Reglas comerciales permanentes SERGEM - Cañaveral (v3.21):
-    - Por Hora (Pollos): Horas Netas * Valor Hora Base.
-    - Básico Quincenal/Mensual (Palmira Mayorista, Moto Carguero Palmitex): si labora >=10 días en quincena,
-      liquida 15 días de básico fijo + HE + Recargo Dom/Fest (si aplica).
-    - Vans Domingo a Domingo (Recargo Dom/Fest == 0): Cant. Días * Tarifa Día + HE * Valor HE.
-    - Motos y Shoppers (Recargo Dom/Fest > 0): TODOS los días laborados (incluyendo domingos/festivos)
-      * Tarifa Día + HE Ordinarias * Valor HE + Horas Dom/Fest * Tarifa Recargo Dom/Fest.
-    """
     df_reg = st.session_state.registros_diarios
     if df_reg.empty:
         return pd.DataFrame(columns=COLS_PREFACTURA)
@@ -1197,18 +1204,15 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
         bal_he_ord = round((g_ord["Horas Netas"] - jornada_base).sum(), 2) if not g_ord.empty else 0.0
         he_df_exceso = round((g_df["Horas Netas"] - jornada_base).clip(lower=0.0).sum(), 2) if not g_df.empty else 0.0
 
-        # Caso 1: Esquema 100% por hora (Pollos Villa Colombia)
         if t_dia == 0 and t_hora_base > 0:
             he_total = 0.0
             balance_he = 0.0
             horas_netas_total = round(grupo["Horas Netas"].sum(), 2)
             valor_total = int(round(horas_netas_total * t_hora_base))
-        # Caso 2: Vans Domingo a Domingo (sin recargo dominical aparte)
         elif t_df_dia == 0 and t_df_hora == 0:
             balance_he = round(bal_he_ord + he_df_exceso, 2)
             he_total = max(0.0, balance_he)
             valor_total = int(round((dias_a_cobrar * t_dia) + (he_total * t_he)))
-        # Caso 3: Motos, Shoppers y Moto Carguero (todos los días laborados + recargo por hora Dom/Fest)
         else:
             balance_he = bal_he_ord
             he_total = max(0.0, balance_he)
@@ -1218,7 +1222,7 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
 
         obs_fabian = ""
         if es_basico and cant_dias >= 10:
-            resp_sergem = f"Liquidado por Básico Quincenal (15 días) + recargos/extras."
+            resp_sergem = "Liquidado por Básico Quincenal (15 días) + recargos/extras."
         elif balance_he < 0:
             resp_sergem = f"Liquidado (faltante ordinario de {abs(balance_he):.2f}h compensado contra extras)."
         else:
@@ -1264,11 +1268,6 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
 # 5. GENERADORES DE EXCEL OFICIALES (RESUMEN EJECUTIVO + PREFACTURA POR GRUPOS)
 # ==============================================================================
 def _clasificar_grupo_prefactura(sede: str) -> str:
-    """
-    Clasificación estricta por grupo de facturación:
-    - Solo sedes Mayoristas exactas van a las pestañas MAYORISTA.
-    - Todo lo que sea Domicilios (ej. Buga Domicilios, Tuluá Domicilios) va a PRE-FACTURA OTROS.
-    """
     s = str(sede).strip().upper()
     if "BUGA MAYORISTA" in s:
         return "PRE-FACTURA MAYORISTA BUGA"
@@ -1286,7 +1285,6 @@ def _clasificar_grupo_prefactura(sede: str) -> str:
 
 
 def _etiquetas_servicio_v1(vehiculo: str, es_basico: bool = False) -> tuple[str, str]:
-    """Devuelve (TIPO DE SERVICIO, DETALLE valor día) según formato comercial SERGEM."""
     v = str(vehiculo).strip().lower()
     if "van" in v:
         return "Van con Conductor", ("Básico Quincenal" if es_basico else "Valor día Vehículo")
@@ -1298,11 +1296,6 @@ def _etiquetas_servicio_v1(vehiculo: str, es_basico: bool = False) -> tuple[str,
 
 
 def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataFrame, df_tarifas: pd.DataFrame) -> list[dict]:
-    """
-    Convierte las líneas consolidadas de Prefactura en filas desglosadas por concepto
-    (Valor día / Básico Quincenal, Horas Extras, Valor Hora Dominical/Festivo, Servicio Entrega de Pollos),
-    incluyendo Observación Cañaveral, Respuesta SERGEM y Estado Auditoría.
-    """
     filas_v1 = []
     if df_pref_grupo.empty:
         return filas_v1
@@ -1348,7 +1341,6 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
         dias_str = str(row["Días Trabajados"])
         fecha_servicio_gral = f"{dias_str} de {mes_largo} de {anio}" if mes_largo else dias_str
 
-        # Caso 1: Esquema 100% por hora (Pollos Villa Colombia)
         if t_dia == 0 and t_hora_base > 0:
             horas_tot = round(sub_d["Horas Netas"].sum(), 2) if not sub_d.empty else round(float(row["Valor Liquidado ($)"]) / t_hora_base, 2)
             filas_v1.append({
@@ -1370,7 +1362,6 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
         he_tot = round(float(row["Horas Extras"]), 2)
         h_df_tot = round(float(row["Horas Dom/Fest"]), 2)
 
-        # Caso 2: Vans Domingo a Domingo (sin recargo dominical aparte)
         if t_df_dia == 0 and t_df_hora == 0:
             if cant_dias > 0:
                 filas_v1.append({
@@ -1400,7 +1391,6 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
                     "RESPUESTA SERGEM": "",
                     "ESTADO AUDITORÍA": est_aud,
                 })
-        # Caso 3: Motos, Shoppers y Moto Carguero (todos los días laborados + recargo Dom/Fest por hora)
         else:
             if cant_dias > 0:
                 filas_v1.append({
@@ -1472,7 +1462,6 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
 
 
 def _escribir_hoja_v1(wb, nombre_hoja: str, filas_v1: list[dict], periodo_txt: str) -> int:
-    """Construye una pestaña ejecutiva corporativa SERGEM con 12 columnas y retorna la fila SUB-TOTAL."""
     ws = wb.create_sheet(title=nombre_hoja)
     ws.views.sheetView[0].showGridLines = True
 
@@ -1487,7 +1476,6 @@ def _escribir_hoja_v1(wb, nombre_hoja: str, filas_v1: list[dict], periodo_txt: s
     fill_zebra = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
     fill_sub = PatternFill(start_color="EBF8FF", end_color="EBF8FF", fill_type="solid")
 
-    # Fila 1: Banner corporativo limpio
     ws.row_dimensions[1].height = 38
     ws.merge_cells("B1:I1")
     ws["B1"] = "SUPERTIENDAS CAÑAVERAL S.A.S. — PREFACTURA DE OPERACIÓN LOGÍSTICA"
@@ -1512,7 +1500,6 @@ def _escribir_hoja_v1(wb, nombre_hoja: str, filas_v1: list[dict], periodo_txt: s
         ws["A1"] = "SERGEM S.A.S."
         ws["A1"].font = Font(name="Calibri", size=11, bold=True, color="D32F2F")
 
-    # Fila 2: Cintillo de metadatos
     ws.row_dimensions[2].height = 22
     ws.merge_cells("A2:L2")
     ws["A2"] = (
@@ -1524,7 +1511,6 @@ def _escribir_hoja_v1(wb, nombre_hoja: str, filas_v1: list[dict], periodo_txt: s
     ws["A2"].fill = fill_banner_sub
     ws["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
 
-    # Fila 3: Encabezados de tabla (12 columnas)
     es_pollos = "POLLOS" in nombre_hoja
     headers = [
         "FECHA DEL SERVICIO",
@@ -1548,7 +1534,6 @@ def _escribir_hoja_v1(wb, nombre_hoja: str, filas_v1: list[dict], periodo_txt: s
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         cell.border = border_cell
 
-    # Filas de datos (desde fila 4)
     row_curr = 4
     for idx_item, item in enumerate(filas_v1):
         ws.row_dimensions[row_curr].height = 21
@@ -1603,7 +1588,6 @@ def _escribir_hoja_v1(wb, nombre_hoja: str, filas_v1: list[dict], periodo_txt: s
 
         row_curr += 1
 
-    # Fila SUB-TOTAL
     sub_row = row_curr
     ws.row_dimensions[sub_row].height = 24
     ws.merge_cells(f"A{sub_row}:H{sub_row}")
@@ -1636,7 +1620,6 @@ def _escribir_hoja_resumen_ejecutivo(
     df_prefactura: pd.DataFrame,
     periodo_txt: str,
 ):
-    """Crea la pestaña RESUMEN_EJECUTIVO como primera hoja del libro con fórmulas vivas y gráfico."""
     ws = wb.create_sheet(title="RESUMEN_EJECUTIVO", index=0)
     ws.views.sheetView[0].showGridLines = True
 
@@ -1863,7 +1846,6 @@ def _escribir_hoja_resumen_ejecutivo(
 
 
 def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFrame, ocultar_nocturnas: bool = False) -> bytes:
-    """Genera el Excel oficial con RESUMEN_EJECUTIVO + 7 pestañas por grupos + Respaldo Diario."""
     output = io.BytesIO()
     df_diario_exp = df_diario.copy()
     if ocultar_nocturnas and "Horas Nocturnas (7pm-6am)" in df_diario_exp.columns:
@@ -2142,7 +2124,7 @@ def render_login():
 
 
 # ==============================================================================
-# 7. MÓDULO TRABAJADOR: MARCACIÓN CON SEDE/VEHÍCULO POR TURNO Y ANTI-DUPLICADOS
+# 7. MÓDULO TRABAJADOR: MARCACIÓN CON TURNO DERECHO Y ANTI-DUPLICADOS
 # ==============================================================================
 @st.dialog("Confirmar Envío de Turno")
 def dialogo_confirmar_turno(registro_pendiente: dict):
@@ -2152,14 +2134,17 @@ def dialogo_confirmar_turno(registro_pendiente: dict):
         if he_val > 0
         else (f"{he_val:.2f} h (Faltante a compensar)" if he_val < 0 else "0.00 h")
     )
+    es_derecho = registro_pendiente["Salida Almuerzo"] == registro_pendiente["Regreso Almuerzo"]
+    texto_almuerzo = "**Turno derecho (sin almuerzo)**" if es_derecho else f"`{registro_pendiente['Salida Almuerzo']}` a `{registro_pendiente['Regreso Almuerzo']}`"
+
     st.markdown(
         f"""
         Verifica los datos antes de guardar en el sistema oficial:
         - **Colaborador:** {registro_pendiente['Mensajero']}
         - **Sede Cañaveral:** **{registro_pendiente['Sede']}** | **Vehículo:** **{registro_pendiente['Vehículo']}**
         - **Fecha:** {registro_pendiente['Fecha']} ({registro_pendiente['Día Semana']} — {registro_pendiente['Tipo Día']})
-        - **Ingreso / Salida Almuerzo:** `{registro_pendiente['Ingreso']}` a `{registro_pendiente['Salida Almuerzo']}`
-        - **Regreso Almuerzo / Salida Turno:** `{registro_pendiente['Regreso Almuerzo']}` a `{registro_pendiente['Salida Turno']}`
+        - **Ingreso / Salida Turno:** `{registro_pendiente['Ingreso']}` a `{registro_pendiente['Salida Turno']}`
+        - **Almuerzo:** {texto_almuerzo}
         - **Horas Netas Productivas:** **{registro_pendiente['Horas Netas']:.2f} h** | **Balance Extra/Faltante:** **{etiqueta_he}**
         - **Horas Nocturnas (control nómina SERGEM):** **{registro_pendiente['Horas Nocturnas (7pm-6am)']:.2f} h**
         - **Observación:** {registro_pendiente['Observación / Soporte']}
@@ -2216,14 +2201,15 @@ def render_vista_trabajador():
     with col_form:
         st.subheader("⏱️ Registrar Horario del Día")
         st.caption(
-            f"Selecciona la sede de Cañaveral y el vehículo con el que trabajaste hoy. "
-            f"El sistema descuenta tu almuerzo real sobre la base de **{st.session_state.jornada_base:.1f} h productivas**."
+            "Selecciona la sede de Cañaveral y el vehículo con el que trabajaste hoy. "
+            "Si trabajaste corrido sin almuerzo (ej. domingo o festivo), marca la casilla **Turno derecho**."
         )
 
         fecha_hoy_co = hoy_colombia()
         fecha_op = st.date_input("Fecha del turno:", value=fecha_hoy_co, max_value=fecha_hoy_co)
         fecha_str = fecha_op.strftime("%Y-%m-%d")
         ya_registrado = existe_turno_duplicado(cedula_usr, fecha_str, consultar_nube_si_vacio=True)
+        es_df_sel = (fecha_op.weekday() == 6) or (fecha_str in FESTIVOS_COLOMBIA)
 
         sedes_canaveral = sorted(st.session_state.tarifas["Sede"].unique().tolist()) or ["Buenos Aires", "Calle 34", "Cra. 1"]
         vehiculos_disp = sorted(st.session_state.tarifas["Vehículo"].unique().tolist()) or ["Moto", "Van", "Shopper", "Moto Carguero"]
@@ -2235,16 +2221,30 @@ def render_vista_trabajador():
         sede_turno = cs1.selectbox("📍 Sede Cañaveral atendida hoy:", sedes_canaveral, index=idx_sede_def)
         vehiculo_turno = cs2.selectbox("🚚 Vehículo utilizado hoy:", vehiculos_disp, index=idx_veh_def)
 
+        turno_derecho = st.checkbox(
+            "⏱️ Turno derecho (sin hora de almuerzo)",
+            value=False,
+            key="chk_turno_derecho_trab",
+        )
+        if es_df_sel and not turno_derecho:
+            st.caption("💡 Hoy es Domingo/Festivo: si trabajaste corrido sin salir a almuerzo, marca la casilla de arriba.")
+
         c1, c2 = st.columns(2)
         h_ing = c1.time_input("1. Hora de Ingreso:", value=time(7, 0))
-        h_sal_alm = c2.time_input("2. Salida a Almuerzo:", value=time(12, 0))
-        c3, c4 = st.columns(2)
-        h_reg_alm = c3.time_input("3. Regreso de Almuerzo:", value=time(13, 0))
-        h_sal = c4.time_input("4. Salida de Turno:", value=time(16, 30))
+        h_sal = c2.time_input("4. Salida de Turno:", value=time(16, 30))
+
+        if turno_derecho:
+            h_sal_alm = time(0, 0)
+            h_reg_alm = time(0, 0)
+        else:
+            c3, c4 = st.columns(2)
+            h_sal_alm = c3.time_input("2. Salida a Almuerzo:", value=time(12, 0))
+            h_reg_alm = c4.time_input("3. Regreso de Almuerzo:", value=time(13, 0))
 
         es_ph = es_esquema_por_hora(sede_turno, vehiculo_turno)
         calc = calcular_jornada_automatica(
-            fecha_op, h_ing, h_sal_alm, h_reg_alm, h_sal, st.session_state.jornada_base, por_hora=es_ph
+            fecha_op, h_ing, h_sal_alm, h_reg_alm, h_sal,
+            st.session_state.jornada_base, por_hora=es_ph, sin_almuerzo=turno_derecho
         )
 
         if es_ph:
@@ -2258,8 +2258,9 @@ def render_vista_trabajador():
         else:
             detalle_extra = "✅ Jornada completa (0.00 h extras)"
 
+        lbl_alm = "Turno derecho (0 min)" if calc["sin_almuerzo"] else f"{calc['min_almuerzo']} min"
         st.info(
-            f"📅 **{calc['dia_semana']} ({calc['tipo_dia']})** — Almuerzo descontado: **{calc['min_almuerzo']} min**  \n"
+            f"📅 **{calc['dia_semana']} ({calc['tipo_dia']})** — Almuerzo descontado: **{lbl_alm}**  \n"
             f"⏱️ Horas netas productivas: **{calc['horas_netas']:.2f} h** | {detalle_extra}  \n"
             f"🌙 Franja nocturna (control interno nómina): **{calc['horas_nocturnas']:.2f} h**"
         )
@@ -2281,6 +2282,7 @@ def render_vista_trabajador():
                 if calc["horas_netas"] <= 0:
                     st.error("Verifica las horas digitadas: el total de horas netas debe ser mayor a 0.")
                 else:
+                    obs_final = obs_txt.strip() if obs_txt.strip() else ("Turno derecho sin almuerzo" if turno_derecho else "Sin novedad")
                     registro_pendiente = {
                         "ID_Reg": generar_siguiente_id_registro(),
                         "Fecha": fecha_str,
@@ -2292,15 +2294,15 @@ def render_vista_trabajador():
                         "Mensajero": info_usr["Nombre Completo"],
                         "Vehículo": vehiculo_turno,
                         "Ingreso": h_ing.strftime("%H:%M"),
-                        "Salida Almuerzo": h_sal_alm.strftime("%H:%M"),
-                        "Regreso Almuerzo": h_reg_alm.strftime("%H:%M"),
+                        "Salida Almuerzo": "00:00" if turno_derecho else h_sal_alm.strftime("%H:%M"),
+                        "Regreso Almuerzo": "00:00" if turno_derecho else h_reg_alm.strftime("%H:%M"),
                         "Salida Turno": h_sal.strftime("%H:%M"),
                         "Horas Netas": calc["horas_netas"],
                         "Horas Extras": calc["horas_extras"],
                         "Horas Dom/Fest": calc["horas_recargo_df"],
                         "Horas Nocturnas (7pm-6am)": calc["horas_nocturnas"],
                         "Validación": "Pendiente Aprobación",
-                        "Observación / Soporte": obs_txt.strip() if obs_txt.strip() else "Sin novedad",
+                        "Observación / Soporte": obs_final,
                         "Registrado_En": ahora_colombia().strftime("%Y-%m-%d %H:%M:%S"),
                     }
                     dialogo_confirmar_turno(registro_pendiente)
@@ -3228,7 +3230,7 @@ def render_tab_digitacion_rapida():
     st.subheader("⚡ Digitación Rápida Administrativa (Contingencia / Planillas Físicas)")
     st.caption(
         "Permite registrar turnos de cualquier mensajero directamente desde Administración "
-        "(ideal para cargar planillas físicas del corte antes del arranque en vivo de los celulares)."
+        "(ideal para cargar planillas físicas o ajustes puntuales)."
     )
 
     df_p = st.session_state.personal
@@ -3243,18 +3245,32 @@ def render_tab_digitacion_rapida():
     sedes_canaveral = sorted(st.session_state.tarifas["Sede"].unique().tolist()) or ["Buenos Aires", "Calle 34", "Cra. 1"]
     vehiculos_disp = sorted(st.session_state.tarifas["Vehículo"].unique().tolist()) or ["Moto", "Van", "Shopper", "Moto Carguero"]
 
+    turno_derecho_adm = st.checkbox(
+        "⏱️ Turno derecho (sin hora de almuerzo)",
+        value=False,
+        key="adm_turno_derecho",
+    )
+
     with st.form("form_digitacion_admin", clear_on_submit=False):
         sel_label = st.selectbox("Selecciona el Mensajero:", list(opciones_pers.keys()))
         cs1, cs2 = st.columns(2)
         sede_adm = cs1.selectbox("📍 Sede Cañaveral:", sedes_canaveral)
         veh_adm = cs2.selectbox("🚚 Vehículo:", vehiculos_disp)
 
-        c1, c2, c3, c4, c5 = st.columns(5)
-        f_turno = c1.date_input("Fecha:", value=hoy_colombia(), key="adm_f_turno")
-        h_in = c2.time_input("Ingreso:", value=time(7, 0), key="adm_h_in")
-        h_sa = c3.time_input("Salida Alm.:", value=time(12, 0), key="adm_h_sa")
-        h_ra = c4.time_input("Regreso Alm.:", value=time(13, 0), key="adm_h_ra")
-        h_out = c5.time_input("Salida Turno:", value=time(16, 30), key="adm_h_out")
+        if turno_derecho_adm:
+            c1, c2, c3 = st.columns(3)
+            f_turno = c1.date_input("Fecha:", value=hoy_colombia(), key="adm_f_turno")
+            h_in = c2.time_input("Ingreso:", value=time(9, 0), key="adm_h_in")
+            h_out = c3.time_input("Salida Turno:", value=time(15, 0), key="adm_h_out")
+            h_sa = time(0, 0)
+            h_ra = time(0, 0)
+        else:
+            c1, c2, c3, c4, c5 = st.columns(5)
+            f_turno = c1.date_input("Fecha:", value=hoy_colombia(), key="adm_f_turno")
+            h_in = c2.time_input("Ingreso:", value=time(7, 0), key="adm_h_in")
+            h_sa = c3.time_input("Salida Alm.:", value=time(12, 0), key="adm_h_sa")
+            h_ra = c4.time_input("Regreso Alm.:", value=time(13, 0), key="adm_h_ra")
+            h_out = c5.time_input("Salida Turno:", value=time(16, 30), key="adm_h_out")
 
         c_obs, c_est = st.columns([2.2, 1])
         obs_adm = c_obs.text_input("Observación / Planilla:", placeholder="Ej. Cargado desde planilla física #104")
@@ -3268,8 +3284,10 @@ def render_tab_digitacion_rapida():
             else:
                 es_ph = es_esquema_por_hora(sede_adm, veh_adm)
                 calc = calcular_jornada_automatica(
-                    f_turno, h_in, h_sa, h_ra, h_out, st.session_state.jornada_base, por_hora=es_ph
+                    f_turno, h_in, h_sa, h_ra, h_out,
+                    st.session_state.jornada_base, por_hora=es_ph, sin_almuerzo=turno_derecho_adm
                 )
+                obs_final_adm = obs_adm.strip() if obs_adm.strip() else ("Turno derecho | Cargado por Administración" if turno_derecho_adm else "Cargado por Administración")
                 fila = {
                     "ID_Reg": generar_siguiente_id_registro(),
                     "Fecha": f_str,
@@ -3281,15 +3299,15 @@ def render_tab_digitacion_rapida():
                     "Mensajero": persona["Nombre Completo"],
                     "Vehículo": veh_adm,
                     "Ingreso": h_in.strftime("%H:%M"),
-                    "Salida Almuerzo": h_sa.strftime("%H:%M"),
-                    "Regreso Almuerzo": h_ra.strftime("%H:%M"),
+                    "Salida Almuerzo": "00:00" if turno_derecho_adm else h_sa.strftime("%H:%M"),
+                    "Regreso Almuerzo": "00:00" if turno_derecho_adm else h_ra.strftime("%H:%M"),
                     "Salida Turno": h_out.strftime("%H:%M"),
                     "Horas Netas": calc["horas_netas"],
                     "Horas Extras": calc["horas_extras"],
                     "Horas Dom/Fest": calc["horas_recargo_df"],
                     "Horas Nocturnas (7pm-6am)": calc["horas_nocturnas"],
                     "Validación": est_adm,
-                    "Observación / Soporte": obs_adm.strip() if obs_adm.strip() else "Cargado por Administración",
+                    "Observación / Soporte": obs_final_adm,
                     "Registrado_En": ahora_colombia().strftime("%Y-%m-%d %H:%M:%S"),
                 }
                 aviso = st.empty()
@@ -3345,8 +3363,8 @@ else:
 
         st.divider()
         st.info(
-            "⏱️ **Reglas vigentes:** Jornada base de **7.0 h productivas**, días completos + recargo Dom/Fest, "
-            "básico quincenal automático, separación estricta de Mayoristas e **históricos protegidos**."
+            "⏱️ **Reglas vigentes:** Jornada base de **7.0 h productivas**, soporte de **turno derecho**, "
+            "días completos + recargo Dom/Fest, básico quincenal automático e **históricos protegidos**."
         )
         st.caption("Desarrollado por **Gestión Logik**")
 
