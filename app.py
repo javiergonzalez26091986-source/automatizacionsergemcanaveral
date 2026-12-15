@@ -15,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.23_media_jornada_y_fechas_novedades"
+SCHEMA_VERSION = "v3.24_monitor_sincro_segundo_plano"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -453,6 +453,84 @@ def render_barra_usuario_y_acciones(texto_html_strip: str, key_prefix: str):
     with c_salir:
         if st.button("🚪 Salir", use_container_width=True, key=f"btn_salir_{key_prefix}"):
             cerrar_sesion_completa()
+
+
+def _huella_registros(df: pd.DataFrame) -> tuple:
+    if df is None or df.empty:
+        return (0, 0, 0, "")
+    aprob = int((df["Validación"] == "Aprobado").sum()) if "Validación" in df.columns else 0
+    pend = int(df["Validación"].isin(["Pendiente", "Pendiente Aprobación"]).sum()) if "Validación" in df.columns else 0
+    ult_id = str(df["ID_Reg"].iloc[-1]) if "ID_Reg" in df.columns and len(df) > 0 else ""
+    return (len(df), aprob, pend, ult_id)
+
+
+def _huella_prefactura(df: pd.DataFrame) -> tuple:
+    if df is None or df.empty:
+        return (0, 0, 0)
+    tot = int(pd.to_numeric(df["Valor Liquidado ($)"], errors="coerce").fillna(0).sum()) if "Valor Liquidado ($)" in df.columns else 0
+    aut = int((df["Estado Auditoría"] == "Autorizado").sum()) if "Estado Auditoría" in df.columns else 0
+    return (len(df), tot, aut)
+
+
+def _render_monitor_segundo_plano_cuerpo(rol_actual: str, sede_asignada: str):
+    """Verifica en segundo plano si hay datos nuevos en Google Sheets sin reiniciar formularios ni tablas."""
+    if not APPS_SCRIPT_URL or rol_actual == "trabajador":
+        return
+
+    cambios_detectados = []
+    ok_r, df_r_raw, _ = leer_hoja_nube("Registros_Diarios")
+    if ok_r:
+        df_r_nube = normalizar_df_registros(df_r_raw)
+        df_r_local = normalizar_df_registros(st.session_state.get("registros_diarios", pd.DataFrame()))
+
+        if sede_asignada and sede_asignada != "Todas":
+            sedes_usr = [s.strip() for s in str(sede_asignada).split(",") if s.strip()]
+            df_r_nube_f = df_r_nube[df_r_nube["Sede"].isin(sedes_usr)]
+            df_r_local_f = df_r_local[df_r_local["Sede"].isin(sedes_usr)]
+        else:
+            df_r_nube_f = df_r_nube
+            df_r_local_f = df_r_local
+
+        if _huella_registros(df_r_nube_f) != _huella_registros(df_r_local_f):
+            diff_n = len(df_r_nube_f) - len(df_r_local_f)
+            if diff_n > 0:
+                cambios_detectados.append(f"+{diff_n} marcación(es) nueva(s)")
+            else:
+                cambios_detectados.append("cambios en marcaciones diarias")
+
+    if rol_actual in ("admin_sergem", "auditor_canaveral"):
+        ok_f, df_f_raw, _ = leer_hoja_nube("Prefactura")
+        if ok_f:
+            df_f_nube = normalizar_df_prefactura(df_f_raw)
+            df_f_local = normalizar_df_prefactura(st.session_state.get("prefactura_q1", pd.DataFrame()))
+            if _huella_prefactura(df_f_nube) != _huella_prefactura(df_f_local):
+                cambios_detectados.append("actualizaciones en Prefactura/Auditoría")
+
+    hora_check = ahora_colombia().strftime("%I:%M:%S %p")
+    if cambios_detectados:
+        detalle = " y ".join(cambios_detectados)
+        c_msg, c_btn = st.columns([4.4, 1.3])
+        with c_msg:
+            st.info(
+                f"🔔 **Novedad en línea ({hora_check} CO):** Se detectaron **{detalle}**. "
+                "Tus ediciones actuales no se perderán; pulsa el botón cuando quieras cargar los cambios."
+            )
+        with c_btn:
+            st.markdown("<div style='height: 4px;'></div>", unsafe_allow_html=True)
+            if st.button("🔄 Cargar novedades", type="primary", use_container_width=True, key="btn_cargar_novedades_bg"):
+                sincronizar_todo_desde_nube(mostrar_toast=True)
+                st.rerun()
+    else:
+        st.caption(f"🟢 Monitor en segundo plano activo (sin interrupciones) • Última verificación: {hora_check} CO")
+
+
+if hasattr(st, "fragment"):
+    @st.fragment(run_every=60)
+    def render_monitor_segundo_plano(rol_actual: str, sede_asignada: str):
+        _render_monitor_segundo_plano_cuerpo(rol_actual, sede_asignada)
+else:
+    def render_monitor_segundo_plano(rol_actual: str, sede_asignada: str):
+        pass
 
 
 # ==============================================================================
@@ -3534,9 +3612,11 @@ else:
         render_vista_trabajador()
 
     elif rol_actual == "encargado_punto":
+        render_monitor_segundo_plano(rol_actual, st.session_state.auth.get("sede_asignada", "Todas"))
         render_vista_encargado_punto(mostrar_cintillo_superior=True)
 
     elif rol_actual == "admin_sergem":
+        render_monitor_segundo_plano(rol_actual, "Todas")
         render_barra_usuario_y_acciones(
             f'🔐 <b>Panel Administración SERGEM ({st.session_state.auth["nombre"]})</b> — Control total de prefacturación ejecutiva por grupos, nómina interna (total + detalle), validación en sitio y tarifas.',
             key_prefix="admin_sergem",
@@ -3567,6 +3647,7 @@ else:
             render_tab_tarifas()
 
     elif rol_actual == "auditor_canaveral":
+        render_monitor_segundo_plano(rol_actual, "Todas")
         render_barra_usuario_y_acciones(
             f'👨‍💼 <b>Auditoría Cañaveral ({st.session_state.auth["nombre"]})</b> — Revisión quincenal, glosas en columnas paralelas y descarga ejecutiva por grupos.',
             key_prefix="aud_canaveral",
