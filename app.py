@@ -15,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.26_regla_dom_esporadicos_moto"
+SCHEMA_VERSION = "v3.27_sincro_silenciosa_segundo_plano"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -173,9 +173,42 @@ st.markdown(
         fill: #FFFFFF !important;
     }
 
+    :root { color-scheme: light only; }
     .stApp {
         background-color: #F4F7FA !important;
         color: #1A202C !important;
+    }
+
+    /* Mantener la pantalla siempre nítida (sin desteñirse ni ponerse clara) en actualizaciones en segundo plano */
+    [data-stale="true"] {
+        opacity: 1 !important;
+        transition: none !important;
+    }
+    [data-stale="true"] button {
+        pointer-events: none !important;
+        opacity: 0.45 !important;
+        cursor: wait !important;
+    }
+
+    /* Aviso flotante limpio y elegante solo cuando se guarda un cambio manual */
+    div[data-testid="stSpinner"] {
+        position: fixed !important;
+        top: 18px !important;
+        left: 50% !important;
+        transform: translateX(-50%) !important;
+        z-index: 999999 !important;
+        background-color: #FFFFFF !important;
+        color: #0F2942 !important;
+        padding: 10px 22px !important;
+        border-radius: 10px !important;
+        border: 1px solid #CBD5E1 !important;
+        border-left: 5px solid #D32F2F !important;
+        box-shadow: 0 6px 20px rgba(15, 41, 66, 0.16) !important;
+        font-weight: 600 !important;
+    }
+    div[data-testid="stSpinner"] * {
+        color: #0F2942 !important;
+        background-color: transparent !important;
     }
     .block-container {
         padding-top: 2.2rem !important;
@@ -443,12 +476,9 @@ def cerrar_sesion_completa():
 
 
 def render_barra_usuario_y_acciones(texto_html_strip: str, key_prefix: str):
-    c_strip, c_sync, c_salir = st.columns([4.6, 1.05, 0.95])
+    c_strip, c_salir = st.columns([5.65, 0.95])
     with c_strip:
         st.markdown(f'<div class="role-strip">{texto_html_strip}</div>', unsafe_allow_html=True)
-    with c_sync:
-        if st.button("🔄 Sincronizar", use_container_width=True, key=f"btn_sync_{key_prefix}"):
-            sincronizar_todo_desde_nube(mostrar_toast=True)
     with c_salir:
         if st.button("🚪 Salir", use_container_width=True, key=f"btn_salir_{key_prefix}"):
             cerrar_sesion_completa()
@@ -456,72 +486,110 @@ def render_barra_usuario_y_acciones(texto_html_strip: str, key_prefix: str):
 
 def _huella_registros(df: pd.DataFrame) -> tuple:
     if df is None or df.empty:
-        return (0, 0, 0, "")
+        return (0, 0, 0, 0.0, "")
     aprob = int((df["Validación"] == "Aprobado").sum()) if "Validación" in df.columns else 0
-    pend = int(df["Validación"].isin(["Pendiente", "Pendiente Aprobación"]).sum()) if "Validación" in df.columns else 0
+    rech = int((df["Validación"] == "Rechazado").sum()) if "Validación" in df.columns else 0
+    sum_hn = round(float(pd.to_numeric(df["Horas Netas"], errors="coerce").fillna(0.0).sum()), 2) if "Horas Netas" in df.columns else 0.0
     ult_id = str(df["ID_Reg"].iloc[-1]) if "ID_Reg" in df.columns and len(df) > 0 else ""
-    return (len(df), aprob, pend, ult_id)
+    return (len(df), aprob, rech, sum_hn, ult_id)
 
 
 def _huella_prefactura(df: pd.DataFrame) -> tuple:
     if df is None or df.empty:
-        return (0, 0, 0)
+        return (0, 0, 0, 0)
     tot = int(pd.to_numeric(df["Valor Liquidado ($)"], errors="coerce").fillna(0).sum()) if "Valor Liquidado ($)" in df.columns else 0
     aut = int((df["Estado Auditoría"] == "Autorizado").sum()) if "Estado Auditoría" in df.columns else 0
-    return (len(df), tot, aut)
+    obs_c = int((df["Estado Auditoría"] == "Con Observación").sum()) if "Estado Auditoría" in df.columns else 0
+    return (len(df), tot, aut, obs_c)
 
 
-def _render_monitor_segundo_plano_cuerpo(rol_actual: str, sede_asignada: str):
-    """Verifica en segundo plano si hay datos nuevos en Google Sheets sin reiniciar formularios ni tablas."""
-    if not APPS_SCRIPT_URL or rol_actual == "trabajador":
+def _huella_personal(df: pd.DataFrame) -> tuple:
+    if df is None or df.empty:
+        return (0, 0)
+    act = int((df["Estado"] == "Activo").sum()) if "Estado" in df.columns else 0
+    return (len(df), act)
+
+
+def _hay_ediciones_activas_en_tablas() -> bool:
+    """Detecta si el usuario está editando celdas en alguna tabla (data_editor) para no interrumpirlo."""
+    prefijos_editor = (
+        "editor_validacion_punto_",
+        "ed_pref_",
+        "editor_cruces_nomina_",
+        "editor_usuarios_admin_",
+        "editor_tarifas_admin_",
+    )
+    for k, val in st.session_state.items():
+        if any(str(k).startswith(p) for p in prefijos_editor) and isinstance(val, dict):
+            if val.get("edited_rows") or val.get("added_rows") or val.get("deleted_rows"):
+                return True
+    return False
+
+
+def _vigilar_actualizaciones_silenciosas_cuerpo(rol_actual: str, sede_asignada: str):
+    """Sincroniza en segundo plano sin blanquear la pantalla ni interrumpir lo que el usuario esté diligenciando."""
+    if not APPS_SCRIPT_URL:
+        return
+    if _hay_ediciones_activas_en_tablas():
         return
 
-    cambios_detectados = []
-    ok_r, df_r_raw, _ = leer_hoja_nube("Registros_Diarios")
-    if ok_r:
-        df_r_nube = normalizar_df_registros(df_r_raw)
-        df_r_local = normalizar_df_registros(st.session_state.get("registros_diarios", pd.DataFrame()))
+    try:
+        cambios = []
+        hubo_cambio = False
 
-        if sede_asignada and sede_asignada != "Todas":
-            sedes_usr = [s.strip() for s in str(sede_asignada).split(",") if s.strip()]
-            df_r_nube_f = df_r_nube[df_r_nube["Sede"].isin(sedes_usr)]
-            df_r_local_f = df_r_local[df_r_local["Sede"].isin(sedes_usr)]
-        else:
-            df_r_nube_f = df_r_nube
-            df_r_local_f = df_r_local
+        ok_r, df_r_raw, _ = _leer_hoja_nube_cacheada("Registros_Diarios")
+        if ok_r:
+            df_r_nube = normalizar_df_registros(df_r_raw)
+            df_r_local = normalizar_df_registros(st.session_state.get("registros_diarios", pd.DataFrame()))
+            if _huella_registros(df_r_nube) != _huella_registros(df_r_local):
+                diff_n = len(df_r_nube) - len(df_r_local)
+                st.session_state.registros_diarios = df_r_nube
+                st.session_state.registros_sincronizados = True
+                hubo_cambio = True
+                if diff_n > 0:
+                    cambios.append(f"+{diff_n} marcación(es) nueva(s)")
+                else:
+                    cambios.append("marcaciones diarias actualizadas")
 
-        if _huella_registros(df_r_nube_f) != _huella_registros(df_r_local_f):
-            diff_n = len(df_r_nube_f) - len(df_r_local_f)
-            if diff_n > 0:
-                cambios_detectados.append(f"+{diff_n} marcación(es) nueva(s)")
-            else:
-                cambios_detectados.append("cambios en marcaciones diarias")
+        if rol_actual in ("admin_sergem", "auditor_canaveral", "encargado_punto"):
+            ok_f, df_f_raw, _ = _leer_hoja_nube_cacheada("Prefactura")
+            if ok_f:
+                df_f_nube = normalizar_df_prefactura(df_f_raw)
+                df_f_local = normalizar_df_prefactura(st.session_state.get("prefactura_q1", pd.DataFrame()))
+                if _huella_prefactura(df_f_nube) != _huella_prefactura(df_f_local):
+                    st.session_state.prefactura_q1 = df_f_nube
+                    hubo_cambio = True
+                    cambios.append("prefactura/auditoría actualizada")
 
-    if rol_actual in ("admin_sergem", "auditor_canaveral"):
-        ok_f, df_f_raw, _ = leer_hoja_nube("Prefactura")
-        if ok_f:
-            df_f_nube = normalizar_df_prefactura(df_f_raw)
-            df_f_local = normalizar_df_prefactura(st.session_state.get("prefactura_q1", pd.DataFrame()))
-            if _huella_prefactura(df_f_nube) != _huella_prefactura(df_f_local):
-                cambios_detectados.append("actualizaciones en Prefactura/Auditoría")
+            ok_p, df_p_raw, _ = _leer_hoja_nube_cacheada("Personal")
+            if ok_p:
+                df_p_nube = normalizar_df_personal(df_p_raw)
+                df_p_local = normalizar_df_personal(st.session_state.get("personal", pd.DataFrame()))
+                if _huella_personal(df_p_nube) != _huella_personal(df_p_local):
+                    st.session_state.personal = df_p_nube
+                    hubo_cambio = True
+                    cambios.append("personal actualizado")
 
-    hora_check = ahora_colombia().strftime("%I:%M:%S %p")
-    if cambios_detectados:
-        detalle = " y ".join(cambios_detectados)
-        st.caption(
-            f"🔔 Novedad detectada en línea ({hora_check} CO): {detalle} • "
-            "Usa 'Sincronizar' para forzar carga inmediata o se integrará al guardar/actualizar."
-        )
-    else:
-        st.caption(f"🟢 Monitor en segundo plano activo (sin interrupciones) • Última verificación: {hora_check} CO")
+        if hubo_cambio:
+            hora_check = ahora_colombia().strftime("%I:%M:%S %p")
+            st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
+            st.session_state.ultima_sincro = hora_check
+            detalle = " y ".join(cambios) if cambios else "datos en línea"
+            st.session_state["toast_bg_pendiente"] = f"☁️ Actualizado en segundo plano ({detalle}) • {hora_check} CO"
+            try:
+                st.rerun(scope="app")
+            except TypeError:
+                st.rerun()
+    except Exception:
+        pass
 
 
 if hasattr(st, "fragment"):
-    @st.fragment(run_every=60)
-    def render_monitor_segundo_plano(rol_actual: str, sede_asignada: str):
-        _render_monitor_segundo_plano_cuerpo(rol_actual, sede_asignada)
+    @st.fragment(run_every="35s")
+    def vigilar_actualizaciones_silenciosas(rol_actual: str, sede_asignada: str):
+        _vigilar_actualizaciones_silenciosas_cuerpo(rol_actual, sede_asignada)
 else:
-    def render_monitor_segundo_plano(rol_actual: str, sede_asignada: str):
+    def vigilar_actualizaciones_silenciosas(rol_actual: str, sede_asignada: str):
         pass
 
 
@@ -692,6 +760,11 @@ def leer_hoja_nube(nombre_hoja: str) -> tuple[bool, pd.DataFrame, str]:
         return False, pd.DataFrame(), str(exc)
 
 
+@st.cache_data(ttl=25, show_spinner=False)
+def _leer_hoja_nube_cacheada(nombre_hoja: str) -> tuple[bool, pd.DataFrame, str]:
+    return leer_hoja_nube(nombre_hoja)
+
+
 def guardar_fila_nube(nombre_hoja: str, row_dict: dict, usuario: str) -> dict:
     if not APPS_SCRIPT_URL:
         return {"ok": False, "error": "APPS_SCRIPT_URL no configurada en Secrets."}
@@ -776,6 +849,7 @@ def reemplazar_hoja_maestra_nube(nombre_hoja: str, df: pd.DataFrame, usuario: st
 
 
 def sincronizar_todo_desde_nube(mostrar_toast: bool = False):
+    st.cache_data.clear()
     ok_p, df_p, err_p = leer_hoja_nube("Personal")
     ok_t, df_t, _ = leer_hoja_nube("Tarifas")
     ok_r, df_r, _ = leer_hoja_nube("Registros_Diarios")
@@ -3602,6 +3676,15 @@ def render_tab_digitacion_rapida():
 if not st.session_state.auth["autenticado"]:
     render_login()
 else:
+    rol_actual = st.session_state.auth["rol"]
+    sede_usr_actual = st.session_state.auth.get("sede_asignada", "Todas")
+
+    vigilar_actualizaciones_silenciosas(rol_actual, sede_usr_actual)
+
+    toast_bg = st.session_state.pop("toast_bg_pendiente", None)
+    if toast_bg:
+        st.toast(toast_bg, icon="☁️")
+
     with st.sidebar:
         if RUTA_LOGO_SERGEM:
             st.image(str(RUTA_LOGO_SERGEM), use_container_width=True)
@@ -3610,12 +3693,14 @@ else:
 
         c_sb1, c_sb2 = st.columns(2)
         if c_sb1.button("🔄 Sincronizar", use_container_width=True, key="sb_sync"):
-            sincronizar_todo_desde_nube(mostrar_toast=True)
+            with st.spinner("⏳ Sincronizando base de datos..."):
+                sincronizar_todo_desde_nube(mostrar_toast=True)
+            st.rerun()
         if c_sb2.button("🚪 Salir", use_container_width=True, key="sb_salir"):
             cerrar_sesion_completa()
 
         if st.session_state.get("nube_conectada"):
-            st.caption(f"🟢 Base sincronizada ({st.session_state.get('ultima_sincro', '')} CO)")
+            st.caption(f"🟢 Sincronización automática activa ({st.session_state.get('ultima_sincro', '')} CO)")
         else:
             st.caption("🔴 Sin conexión con la base de datos")
 
@@ -3628,17 +3713,13 @@ else:
 
     render_encabezado_corporativo(mostrar_badges=True)
 
-    rol_actual = st.session_state.auth["rol"]
-
     if rol_actual == "trabajador":
         render_vista_trabajador()
 
     elif rol_actual == "encargado_punto":
-        render_monitor_segundo_plano(rol_actual, st.session_state.auth.get("sede_asignada", "Todas"))
         render_vista_encargado_punto(mostrar_cintillo_superior=True)
 
     elif rol_actual == "admin_sergem":
-        render_monitor_segundo_plano(rol_actual, "Todas")
         render_barra_usuario_y_acciones(
             f'🔐 <b>Panel Administración SERGEM ({st.session_state.auth["nombre"]})</b> — Control total de prefacturación ejecutiva por grupos, nómina interna (total + detalle), validación en sitio y tarifas.',
             key_prefix="admin_sergem",
@@ -3669,7 +3750,6 @@ else:
             render_tab_tarifas()
 
     elif rol_actual == "auditor_canaveral":
-        render_monitor_segundo_plano(rol_actual, "Todas")
         render_barra_usuario_y_acciones(
             f'👨‍💼 <b>Auditoría Cañaveral ({st.session_state.auth["nombre"]})</b> — Revisión quincenal, glosas en columnas paralelas y descarga ejecutiva por grupos.',
             key_prefix="aud_canaveral",
