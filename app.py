@@ -15,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.27_sincro_silenciosa_segundo_plano"
+SCHEMA_VERSION = "v3.29_sedes_canaveral_y_otro_cliente"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -765,7 +765,7 @@ def _leer_hoja_nube_cacheada(nombre_hoja: str) -> tuple[bool, pd.DataFrame, str]
     return leer_hoja_nube(nombre_hoja)
 
 
-def guardar_fila_nube(nombre_hoja: str, row_dict: dict, usuario: str) -> dict:
+def guardar_fila_nube(nombre_hoja: str, row_dict: dict, usuario: str, allow_multi_sede: bool = False) -> dict:
     if not APPS_SCRIPT_URL:
         return {"ok": False, "error": "APPS_SCRIPT_URL no configurada en Secrets."}
     try:
@@ -776,6 +776,7 @@ def guardar_fila_nube(nombre_hoja: str, row_dict: dict, usuario: str) -> dict:
                 "sheet": nombre_hoja,
                 "row": row_dict,
                 "usuario": usuario,
+                "allow_multi_sede": allow_multi_sede,
             },
             timeout=20,
         )
@@ -1138,7 +1139,35 @@ def init_state():
 init_state()
 
 
-def existe_turno_duplicado(cedula: str, fecha_str: str, consultar_nube_si_vacio: bool = True) -> bool:
+OPCION_OTRA_SEDE = "➕ Otro cliente / Otra sede (Especificar)"
+
+
+def obtener_catalogo_sedes_canaveral(incluir_opcion_otra: bool = True) -> list[str]:
+    """Devuelve exclusivamente las sedes de la operación Cañaveral (desde Tarifas) + opción de otro cliente/sede."""
+    sedes_set = set()
+    df_t = st.session_state.get("tarifas", pd.DataFrame())
+    if not df_t.empty and "Sede" in df_t.columns:
+        for s in df_t["Sede"].dropna().astype(str):
+            s_clean = s.strip()
+            if s_clean:
+                sedes_set.add(s_clean)
+
+    if not sedes_set:
+        sedes_set.update([
+            "Buenos Aires", "Buga Domicilios", "Buga Mayorista", "Calle 34",
+            "Cra. 1", "Jamundí", "Palmira Mayorista", "Palmitex",
+            "Pollos Villa Colombia", "Roldanillo", "Tuluá Domicilios",
+            "Tuluá Mayorista", "Zarzal",
+        ])
+
+    lista = sorted(sedes_set, key=lambda x: x.lower())
+    if incluir_opcion_otra:
+        lista.append(OPCION_OTRA_SEDE)
+    return lista
+
+
+def obtener_turnos_activos_fecha(cedula: str, fecha_str: str, consultar_nube_si_vacio: bool = True) -> pd.DataFrame:
+    """Devuelve los turnos activos (no rechazados) registrados por un colaborador en una fecha."""
     if consultar_nube_si_vacio and not st.session_state.get("registros_sincronizados", False):
         ok_r, df_r, _ = leer_hoja_nube("Registros_Diarios")
         if ok_r:
@@ -1147,13 +1176,27 @@ def existe_turno_duplicado(cedula: str, fecha_str: str, consultar_nube_si_vacio:
 
     df_reg = st.session_state.registros_diarios
     if df_reg.empty:
-        return False
+        return pd.DataFrame(columns=COLS_REGISTROS)
     ced_limpia = _limpiar_texto_id(cedula)
-    coincidencias = df_reg[
+    return df_reg[
         (df_reg["Cédula"].apply(_limpiar_texto_id) == ced_limpia)
         & (df_reg["Fecha"].apply(_normalizar_fecha_str) == fecha_str)
         & (df_reg["Validación"].astype(str).str.strip() != "Rechazado")
-    ]
+    ].copy()
+
+
+def existe_turno_duplicado(
+    cedula: str,
+    fecha_str: str,
+    sede: str | None = None,
+    consultar_nube_si_vacio: bool = True,
+) -> bool:
+    coincidencias = obtener_turnos_activos_fecha(cedula, fecha_str, consultar_nube_si_vacio=consultar_nube_si_vacio)
+    if coincidencias.empty:
+        return False
+    if sede is not None and str(sede).strip() != "":
+        sede_norm = str(sede).strip().lower()
+        coincidencias = coincidencias[coincidencias["Sede"].astype(str).str.strip().str.lower() == sede_norm]
     return not coincidencias.empty
 
 
@@ -1366,6 +1409,8 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
         vinculacion = match_p.iloc[0]["Vinculación"] if not match_p.empty else "Prestación de Servicios"
 
         match_t = df_tarifas[(df_tarifas["Sede"] == sede) & (df_tarifas["Vehículo"] == vehiculo)]
+        if match_t.empty and not df_tarifas.empty:
+            match_t = df_tarifas[df_tarifas["Vehículo"] == vehiculo]
         if not match_t.empty:
             t_dia = float(match_t.iloc[0]["Tarifa Día ($)"])
             t_he = float(match_t.iloc[0]["Valor Hora Extra ($)"])
@@ -2408,11 +2453,12 @@ def dialogo_confirmar_turno(registro_pendiente: dict):
     else:
         texto_almuerzo = f"`{registro_pendiente['Salida Almuerzo']}` a `{registro_pendiente['Regreso Almuerzo']}`"
 
+    es_turno_adicional = "[TURNO ADICIONAL OTRA SEDE/CLIENTE]" in obs_reg
     st.markdown(
         f"""
         Verifica los datos antes de guardar en el sistema oficial:
         - **Colaborador:** {registro_pendiente['Mensajero']}
-        - **Sede Cañaveral:** **{registro_pendiente['Sede']}** | **Vehículo:** **{registro_pendiente['Vehículo']}**
+        - **Sede / Cliente atendido:** **{registro_pendiente['Sede']}** | **Vehículo:** **{registro_pendiente['Vehículo']}**
         - **Fecha:** {registro_pendiente['Fecha']} ({registro_pendiente['Día Semana']} — {registro_pendiente['Tipo Día']})
         - **Ingreso / Salida Turno:** `{registro_pendiente['Ingreso']}` a `{registro_pendiente['Salida Turno']}`
         - **Almuerzo:** {texto_almuerzo}
@@ -2432,6 +2478,7 @@ def dialogo_confirmar_turno(registro_pendiente: dict):
             "Registros_Diarios",
             registro_pendiente,
             usuario=f"Trabajador:{registro_pendiente['Cédula']}",
+            allow_multi_sede=es_turno_adicional,
         )
         if res.get("ok"):
             sincronizar_todo_desde_nube(mostrar_toast=False)
@@ -2479,18 +2526,62 @@ def render_vista_trabajador():
         fecha_hoy_co = hoy_colombia()
         fecha_op = st.date_input("Fecha del turno:", value=fecha_hoy_co, max_value=fecha_hoy_co)
         fecha_str = fecha_op.strftime("%Y-%m-%d")
-        ya_registrado = existe_turno_duplicado(cedula_usr, fecha_str, consultar_nube_si_vacio=True)
+        turnos_hoy = obtener_turnos_activos_fecha(cedula_usr, fecha_str, consultar_nube_si_vacio=True)
+        ya_registrado = not turnos_hoy.empty
         es_df_sel = (fecha_op.weekday() == 6) or (fecha_str in FESTIVOS_COLOMBIA)
 
-        sedes_canaveral = sorted(st.session_state.tarifas["Sede"].unique().tolist()) or ["Buenos Aires", "Calle 34", "Cra. 1"]
+        registrar_otro_cliente = False
+        sedes_ya_registradas = []
+        if ya_registrado:
+            sedes_ya_registradas = sorted(turnos_hoy["Sede"].astype(str).str.strip().unique().tolist())
+            resumen_hoy_txt = " · ".join(
+                f"**{r['Sede']}** (`{r['Ingreso']}-{r['Salida Turno']}`, {r['Validación']})"
+                for _, r in turnos_hoy.iterrows()
+            )
+            st.warning(
+                f"🔒 Ya registraste turno para el **{fecha_str}** en: {resumen_hoy_txt}."
+            )
+            registrar_otro_cliente = st.checkbox(
+                "➕ Trabajé en otro cliente / otra sede hoy (Registrar turno adicional)",
+                value=False,
+                key=f"chk_otro_cliente_{fecha_str}",
+            )
+
+        catalogo_sedes = obtener_catalogo_sedes_canaveral(incluir_opcion_otra=True)
+        if registrar_otro_cliente and sedes_ya_registradas:
+            sedes_ya_lower = {s.lower() for s in sedes_ya_registradas}
+            sedes_disponibles = [
+                s for s in catalogo_sedes
+                if s == OPCION_OTRA_SEDE or s.lower() not in sedes_ya_lower
+            ]
+        else:
+            sedes_disponibles = catalogo_sedes
+
         vehiculos_disp = sorted(st.session_state.tarifas["Vehículo"].unique().tolist()) or ["Moto", "Van", "Shopper", "Moto Carguero"]
 
-        idx_sede_def = sedes_canaveral.index(info_usr["Sede"]) if info_usr["Sede"] in sedes_canaveral else 0
+        idx_sede_def = sedes_disponibles.index(info_usr["Sede"]) if info_usr["Sede"] in sedes_disponibles else 0
         idx_veh_def = vehiculos_disp.index(info_usr["Vehículo"]) if info_usr["Vehículo"] in vehiculos_disp else 0
 
         cs1, cs2 = st.columns(2)
-        sede_turno = cs1.selectbox("📍 Sede Cañaveral atendida hoy:", sedes_canaveral, index=idx_sede_def)
+        sede_sel = cs1.selectbox(
+            "📍 Sede Cañaveral atendida hoy:",
+            sedes_disponibles,
+            index=idx_sede_def,
+            key=f"sel_sede_trab_{fecha_str}_{registrar_otro_cliente}",
+        )
         vehiculo_turno = cs2.selectbox("🚚 Vehículo utilizado hoy:", vehiculos_disp, index=idx_veh_def)
+
+        es_otra_sede_manual = (sede_sel == OPCION_OTRA_SEDE)
+        otra_sede_txt = ""
+        if es_otra_sede_manual:
+            otra_sede_txt = st.text_input(
+                "✍️ Especifica el cliente o sede donde trabajaste hoy:",
+                placeholder="Ej. Grupo Éxito, Carulla, Constructora Bolívar, Apoyo Externo...",
+                key="input_otra_sede_trab",
+            ).strip()
+            sede_turno = otra_sede_txt if otra_sede_txt else ""
+        else:
+            sede_turno = sede_sel
 
         modalidad_turno = st.selectbox(
             "⏱️ Modalidad de jornada:",
@@ -2569,26 +2660,39 @@ def render_vista_trabajador():
             key="obs_trabajador_input",
         )
 
-        if ya_registrado:
-            st.warning(
-                f"🔒 Ya registraste un turno para el **{fecha_str}**. Si necesitas corregirlo, "
-                "solicita al Encargado de Punto o Administración que lo rechace primero."
-            )
+        if ya_registrado and not registrar_otro_cliente:
+            st.caption("💡 Si hoy rotaste o cubriste otro cliente o sede distinta, marca la casilla **➕ Trabajé en otro cliente / otra sede hoy** arriba.")
             st.button("✅ Turno Ya Registrado para esta Fecha", use_container_width=True, disabled=True)
         else:
-            if st.button("✅ Enviar Reporte de Horario", use_container_width=True, type="primary"):
-                if calc["horas_netas"] <= 0:
+            lbl_btn_enviar = (
+                "✅ Enviar Turno Adicional (Otro Cliente / Sede)"
+                if registrar_otro_cliente
+                else "✅ Enviar Reporte de Horario"
+            )
+            if st.button(lbl_btn_enviar, use_container_width=True, type="primary"):
+                if es_otra_sede_manual and not sede_turno:
+                    st.error("Por favor escribe el nombre del cliente o sede donde trabajaste hoy.")
+                elif existe_turno_duplicado(cedula_usr, fecha_str, sede=sede_turno, consultar_nube_si_vacio=True):
+                    st.error(
+                        f"🔒 Ya registraste un turno en **{sede_turno}** para el **{fecha_str}**. "
+                        "Selecciona una sede o cliente diferente, o solicita al Encargado que rechace el anterior."
+                    )
+                elif calc["horas_netas"] <= 0:
                     st.error("Verifica las horas digitadas: el total de horas netas debe ser mayor a 0.")
                 else:
                     obs_limpia = obs_txt.strip()
+                    prefijos = []
+                    if registrar_otro_cliente:
+                        prefijos.append("[TURNO ADICIONAL OTRA SEDE/CLIENTE]")
+                    if es_otra_sede_manual:
+                        prefijos.append("[OTRA SEDE / OTRO CLIENTE]")
                     if es_mj_am:
-                        obs_final = f"[MEDIA JORNADA AM] {obs_limpia}".strip()
+                        prefijos.append("[MEDIA JORNADA AM]")
                     elif es_mj_pm:
-                        obs_final = f"[MEDIA JORNADA PM] {obs_limpia}".strip()
-                    elif turno_derecho:
-                        obs_final = obs_limpia if obs_limpia else "Turno derecho sin almuerzo"
-                    else:
-                        obs_final = obs_limpia if obs_limpia else "Sin novedad"
+                        prefijos.append("[MEDIA JORNADA PM]")
+
+                    cuerpo_obs = obs_limpia if obs_limpia else ("Turno derecho sin almuerzo" if turno_derecho else "Sin novedad")
+                    obs_final = f"{' '.join(prefijos)} {cuerpo_obs}".strip()
 
                     registro_pendiente = {
                         "ID_Reg": generar_siguiente_id_registro(),
@@ -3294,7 +3398,7 @@ def render_tab_personal():
     )
 
     col_alta, col_retiro = st.columns(2)
-    sedes_opciones = sorted(st.session_state.tarifas["Sede"].unique().tolist()) or ["Buenos Aires", "Calle 34", "Cra. 1"]
+    sedes_opciones = obtener_catalogo_sedes_canaveral(incluir_opcion_otra=False)
     vehiculos_opciones = sorted(st.session_state.tarifas["Vehículo"].unique().tolist()) or ["Moto", "Van", "Shopper", "Moto Carguero"]
     fecha_hoy_co = hoy_colombia()
 
@@ -3551,7 +3655,7 @@ def render_tab_digitacion_rapida():
         f"{row['Nombre Completo']} ({row['Cédula']} - {row['Sede']})": row
         for _, row in df_p.iterrows()
     }
-    sedes_canaveral = sorted(st.session_state.tarifas["Sede"].unique().tolist()) or ["Buenos Aires", "Calle 34", "Cra. 1"]
+    sedes_canaveral = obtener_catalogo_sedes_canaveral(incluir_opcion_otra=True)
     vehiculos_disp = sorted(st.session_state.tarifas["Vehículo"].unique().tolist()) or ["Moto", "Van", "Shopper", "Moto Carguero"]
 
     modalidad_adm = st.selectbox(
@@ -3572,8 +3676,18 @@ def render_tab_digitacion_rapida():
     with st.form("form_digitacion_admin", clear_on_submit=False):
         sel_label = st.selectbox("Selecciona el Mensajero:", list(opciones_pers.keys()))
         cs1, cs2 = st.columns(2)
-        sede_adm = cs1.selectbox("📍 Sede Cañaveral:", sedes_canaveral)
+        sede_adm_sel = cs1.selectbox("📍 Sede / Cliente:", sedes_canaveral)
         veh_adm = cs2.selectbox("🚚 Vehículo:", vehiculos_disp)
+        otra_sede_adm = st.text_input(
+            "✍️ Si elegiste 'Otra sede / Otro cliente', escribe aquí el nombre:",
+            placeholder="Ej. Éxito Chipichape, Carulla, Apoyo Externo...",
+            key="adm_otra_sede_txt",
+        ).strip()
+        permitir_multi_adm = st.checkbox(
+            "➕ Permitir turno adicional en otra sede/cliente en esta misma fecha",
+            value=False,
+            key="adm_allow_multi_sede",
+        )
 
         if turno_derecho_adm:
             if es_mj_am_adm:
@@ -3603,8 +3717,19 @@ def render_tab_digitacion_rapida():
         if st.form_submit_button("💾 Guardar Turno", type="primary", use_container_width=True):
             persona = opciones_pers[sel_label]
             f_str = f_turno.strftime("%Y-%m-%d")
-            if existe_turno_duplicado(persona["Cédula"], f_str, consultar_nube_si_vacio=True):
-                st.error(f"⚠️ Ya existe un turno registrado para {persona['Nombre Completo']} en la fecha {f_str}.")
+            sede_adm = otra_sede_adm if sede_adm_sel == OPCION_OTRA_SEDE else sede_adm_sel
+            if sede_adm_sel == OPCION_OTRA_SEDE and not sede_adm:
+                st.error("Por favor escribe el nombre de la sede o cliente en el campo correspondiente.")
+            elif existe_turno_duplicado(
+                persona["Cédula"],
+                f_str,
+                sede=(sede_adm if permitir_multi_adm else None),
+                consultar_nube_si_vacio=True,
+            ):
+                st.error(
+                    f"⚠️ Ya existe un turno registrado para {persona['Nombre Completo']} en la fecha {f_str}"
+                    + (f" (Sede: {sede_adm})." if permitir_multi_adm else ". Marca la casilla de turno adicional si fue en otro cliente/sede.")
+                )
             else:
                 es_ph = es_esquema_por_hora(sede_adm, veh_adm)
                 calc = calcular_jornada_automatica(
@@ -3652,6 +3777,7 @@ def render_tab_digitacion_rapida():
                     "Registros_Diarios",
                     fila,
                     usuario=st.session_state.auth["nombre"],
+                    allow_multi_sede=permitir_multi_adm,
                 )
                 if res.get("ok"):
                     sincronizar_todo_desde_nube(mostrar_toast=False)
