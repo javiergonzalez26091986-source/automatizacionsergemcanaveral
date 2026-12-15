@@ -15,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.24_monitor_sincro_segundo_plano"
+SCHEMA_VERSION = "v3.26_regla_dom_esporadicos_moto"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -449,7 +449,6 @@ def render_barra_usuario_y_acciones(texto_html_strip: str, key_prefix: str):
     with c_sync:
         if st.button("🔄 Sincronizar", use_container_width=True, key=f"btn_sync_{key_prefix}"):
             sincronizar_todo_desde_nube(mostrar_toast=True)
-            st.rerun()
     with c_salir:
         if st.button("🚪 Salir", use_container_width=True, key=f"btn_salir_{key_prefix}"):
             cerrar_sesion_completa()
@@ -509,17 +508,10 @@ def _render_monitor_segundo_plano_cuerpo(rol_actual: str, sede_asignada: str):
     hora_check = ahora_colombia().strftime("%I:%M:%S %p")
     if cambios_detectados:
         detalle = " y ".join(cambios_detectados)
-        c_msg, c_btn = st.columns([4.4, 1.3])
-        with c_msg:
-            st.info(
-                f"🔔 **Novedad en línea ({hora_check} CO):** Se detectaron **{detalle}**. "
-                "Tus ediciones actuales no se perderán; pulsa el botón cuando quieras cargar los cambios."
-            )
-        with c_btn:
-            st.markdown("<div style='height: 4px;'></div>", unsafe_allow_html=True)
-            if st.button("🔄 Cargar novedades", type="primary", use_container_width=True, key="btn_cargar_novedades_bg"):
-                sincronizar_todo_desde_nube(mostrar_toast=True)
-                st.rerun()
+        st.caption(
+            f"🔔 Novedad detectada en línea ({hora_check} CO): {detalle} • "
+            "Usa 'Sincronizar' para forzar carga inmediata o se integrará al guardar/actualizar."
+        )
     else:
         st.caption(f"🟢 Monitor en segundo plano activo (sin interrupciones) • Última verificación: {hora_check} CO")
 
@@ -1310,11 +1302,35 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
         else:
             t_dia, t_he, t_df_dia, t_df_hora, t_hora_base, obs_tarifa = 173000.0, 25800.0, 0.0, 28900.0, 0.0, ""
 
-        es_basico = _es_tarifa_basico_mensual(obs_tarifa, vehiculo)
-        dias_a_cobrar = 15.0 if (es_basico and cant_dias >= 10) else cant_dias
-
         g_ord = grupo[grupo["Tipo Día"] != "Domingo / Festivo"]
         g_df = grupo[grupo["Tipo Día"] == "Domingo / Festivo"]
+
+        cant_dias_ord = 0.0
+        for _, g_fecha in g_ord.groupby("Fecha"):
+            pesos_f = g_fecha["Observación / Soporte"].apply(lambda o: 0.5 if _es_media_jornada(o) else 1.0)
+            cant_dias_ord += min(1.0, float(pesos_f.sum()))
+        cant_dias_ord = round(cant_dias_ord, 2)
+
+        es_basico = _es_tarifa_basico_mensual(obs_tarifa, vehiculo)
+        es_por_hora = (t_dia == 0 and t_hora_base > 0)
+        es_van_dom_a_dom = (t_df_dia == 0 and t_df_hora == 0)
+
+        # Regla de apoyo esporádico en Moto/Shopper: si labora <= 2 días ordinarios y hace domingos/festivos,
+        # los domingos/festivos se cobran solo por hora dominical sin sumar día base ordinario adicional.
+        es_apoyo_esporadico_df = (
+            (not es_basico)
+            and (not es_por_hora)
+            and (not es_van_dom_a_dom)
+            and (dias_df > 0)
+            and (cant_dias_ord <= 2.0)
+        )
+
+        if es_apoyo_esporadico_df:
+            dias_a_cobrar = cant_dias_ord
+            if not g_ord.empty:
+                dias_str = ",".join(str(d) for d in sorted(g_ord["Día"].unique().tolist()))
+        else:
+            dias_a_cobrar = 15.0 if (es_basico and cant_dias >= 10) else cant_dias
 
         def _base_fila_obs(obs_val):
             return round(jornada_base / 2.0, 2) if _es_media_jornada(obs_val) else jornada_base
@@ -1350,6 +1366,8 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
         obs_fabian = ""
         if es_basico and cant_dias >= 10:
             resp_sergem = "Liquidado por Básico Quincenal (15 días) + recargos/extras."
+        elif es_apoyo_esporadico_df:
+            resp_sergem = "Liquidado apoyo esporádico (días ordinarios + horas dom/fest sin día base adicional)."
         elif balance_he < 0:
             resp_sergem = f"Liquidado (faltante ordinario de {abs(balance_he):.2f}h compensado contra extras)."
         else:
@@ -1493,9 +1511,14 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
         # 1) Días base: separar automáticamente días completos vs. medias jornadas (AM/PM) con sus fechas exactas
         if cant_dias > 0:
             if not es_basico and not sub_d.empty:
-                mask_mj = sub_d["Observación / Soporte"].apply(_es_media_jornada)
-                sub_mj = sub_d[mask_mj].sort_values(by="Fecha")
-                sub_full = sub_d[~mask_mj]
+                sub_d_dias = (
+                    sub_d[sub_d["Tipo Día"] != "Domingo / Festivo"]
+                    if (not es_van_dom_a_dom and h_df_tot > 0 and cant_dias <= 2.0)
+                    else sub_d
+                )
+                mask_mj = sub_d_dias["Observación / Soporte"].apply(_es_media_jornada)
+                sub_mj = sub_d_dias[mask_mj].sort_values(by="Fecha")
+                sub_full = sub_d_dias[~mask_mj]
             else:
                 sub_mj = pd.DataFrame()
                 sub_full = pd.DataFrame()
@@ -3588,7 +3611,6 @@ else:
         c_sb1, c_sb2 = st.columns(2)
         if c_sb1.button("🔄 Sincronizar", use_container_width=True, key="sb_sync"):
             sincronizar_todo_desde_nube(mostrar_toast=True)
-            st.rerun()
         if c_sb2.button("🚪 Salir", use_container_width=True, key="sb_salir"):
             cerrar_sesion_completa()
 
