@@ -15,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.22_turno_derecho_y_fix_nocturnas"
+SCHEMA_VERSION = "v3.23_media_jornada_y_fechas_novedades"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -408,7 +408,7 @@ def render_encabezado_corporativo(mostrar_badges: bool = True):
         f'<div class="corp-logo-box">{html_logo_der}</div>'
         '</div>'
         '<div class="corp-sub-banner">'
-        '<p>Marcación diaria con almuerzo real o turno derecho, prefacturación corporativa por grupos y nómina totalizada y al detalle.</p>'
+        '<p>Marcación diaria (jornada completa, turno derecho o media jornada AM/PM), prefacturación por grupos con fechas exactas de novedades y nómina.</p>'
         f'{badges_html}'
         '</div>'
         '</div>'
@@ -588,9 +588,9 @@ def normalizar_df_prefactura(df: pd.DataFrame) -> pd.DataFrame:
     df["Cédula"] = df["Cédula"].apply(_limpiar_texto_id)
     df["Días Trabajados"] = df["Días Trabajados"].apply(_limpiar_texto_id)
     df = df[df["Quincena"].astype(str).str.strip() != ""].copy()
-    for col_i in ["Cant. Días", "Días Dom/Fest", "Valor Liquidado ($)"]:
+    for col_i in ["Días Dom/Fest", "Valor Liquidado ($)"]:
         df[col_i] = pd.to_numeric(df[col_i], errors="coerce").fillna(0).astype(int)
-    for col_f in ["Horas Extras", "Horas Dom/Fest"]:
+    for col_f in ["Cant. Días", "Horas Extras", "Horas Dom/Fest"]:
         df[col_f] = pd.to_numeric(df[col_f], errors="coerce").fillna(0.0).round(2)
     return df
 
@@ -829,6 +829,23 @@ def _es_tarifa_basico_mensual(obs_tarifa: str, vehiculo: str) -> bool:
     return ("BÁSICO" in txt or "BASICO" in txt) and ("4.226.361" in txt or "MENSUAL" in txt or "CARGUERO" in txt)
 
 
+def _es_media_jornada(obs_texto: str) -> bool:
+    """Detecta si una marcación corresponde a Media Jornada (AM o PM)."""
+    return "MEDIA JORNADA" in str(obs_texto or "").upper()
+
+
+def _etiqueta_media_jornada(obs_texto: str) -> str:
+    """Devuelve 'AM', 'PM' o 'AM/PM' según la observación registrada."""
+    txt = str(obs_texto or "").upper()
+    if "MEDIA JORNADA AM" in txt:
+        return "AM"
+    if "MEDIA JORNADA PM" in txt:
+        return "PM"
+    if "MEDIA JORNADA" in txt:
+        return "AM/PM"
+    return ""
+
+
 def _solapamiento_minutos(ini1: datetime, fin1: datetime, ini2: datetime, fin2: datetime) -> float:
     inicio_max = max(ini1, ini2)
     fin_min = min(fin1, fin2)
@@ -872,13 +889,15 @@ def calcular_jornada_automatica(
     jornada_base: float = 7.0,
     por_hora: bool = False,
     sin_almuerzo: bool = False,
+    media_jornada: bool = False,
 ) -> dict:
     dt_ing = datetime.combine(fecha_op, h_ingreso)
     dt_sal = datetime.combine(fecha_op, h_salida)
     if dt_sal < dt_ing:
         dt_sal += timedelta(days=1)
 
-    es_turno_derecho = sin_almuerzo or (h_sal_almuerzo == h_reg_almuerzo)
+    es_turno_derecho = sin_almuerzo or media_jornada or (h_sal_almuerzo == h_reg_almuerzo)
+    base_efectiva = round(float(jornada_base) / 2.0, 2) if media_jornada else float(jornada_base)
 
     if es_turno_derecho:
         dt_sal_alm = None
@@ -905,10 +924,10 @@ def calcular_jornada_automatica(
         horas_extras = 0.0
         horas_recargo_df = horas_netas if es_dom_fest else 0.0
     elif es_dom_fest:
-        horas_extras = round(max(0.0, horas_netas - jornada_base), 2)
+        horas_extras = round(max(0.0, horas_netas - base_efectiva), 2)
         horas_recargo_df = horas_netas
     else:
-        horas_extras = round(horas_netas - jornada_base, 2)
+        horas_extras = round(horas_netas - base_efectiva, 2)
         horas_recargo_df = 0.0
 
     horas_nocturnas = _calcular_horas_nocturnas(
@@ -921,6 +940,8 @@ def calcular_jornada_automatica(
         "es_dom_fest": es_dom_fest,
         "por_hora": por_hora,
         "sin_almuerzo": es_turno_derecho,
+        "media_jornada": media_jornada,
+        "base_efectiva": base_efectiva,
         "min_almuerzo": int(round(min_almuerzo)),
         "horas_netas": horas_netas,
         "horas_extras": horas_extras,
@@ -1042,11 +1063,17 @@ def detectar_novedades_jornada_incompleta(df_registros: pd.DataFrame) -> pd.Data
         return pd.DataFrame()
 
     es_ph = activos.apply(lambda r: (str(r["Sede"]).strip(), str(r["Vehículo"]).strip()) in set_por_hora, axis=1)
-    incompletos = activos[(~es_ph) & (activos["Horas Netas"] < jornada_base)].copy()
+    base_esperada = activos["Observación / Soporte"].apply(
+        lambda obs: round(jornada_base / 2.0, 2) if _es_media_jornada(obs) else jornada_base
+    )
+    incompletos = activos[(~es_ph) & (activos["Horas Netas"] < base_esperada)].copy()
     if incompletos.empty:
         return pd.DataFrame()
 
-    incompletos["Faltante (h)"] = (jornada_base - incompletos["Horas Netas"]).round(2)
+    base_inc = incompletos["Observación / Soporte"].apply(
+        lambda obs: round(jornada_base / 2.0, 2) if _es_media_jornada(obs) else jornada_base
+    )
+    incompletos["Faltante (h)"] = (base_inc - incompletos["Horas Netas"]).round(2)
     return incompletos[
         ["ID_Reg", "Fecha", "Día Semana", "Sede", "Cédula", "Mensajero", "Vehículo", "Ingreso", "Salida Turno", "Horas Netas", "Faltante (h)", "Observación / Soporte"]
     ].sort_values(by=["Fecha", "Mensajero"], ascending=[False, True])
@@ -1082,22 +1109,25 @@ def construir_tablas_nomina(df_registros: pd.DataFrame) -> tuple[pd.DataFrame, p
         fest_ord = 0.0
         he_fest = 0.0
 
+        es_mj = _es_media_jornada(r.get("Observación / Soporte", ""))
+        base_fila = round(jornada_base / 2.0, 2) if es_mj else jornada_base
+
         if por_hora:
             j_ord = h_net
             bal_he_ord = 0.0
             tipo_nom = "Por Hora"
         elif es_festivo:
-            fest_ord = round(min(h_net, jornada_base), 2)
-            he_fest = round(max(0.0, h_net - jornada_base), 2)
-            tipo_nom = "Festivo"
+            fest_ord = round(min(h_net, base_fila), 2)
+            he_fest = round(max(0.0, h_net - base_fila), 2)
+            tipo_nom = "Festivo (½)" if es_mj else "Festivo"
         elif es_domingo:
-            dom_ord = round(min(h_net, jornada_base), 2)
-            he_dom = round(max(0.0, h_net - jornada_base), 2)
-            tipo_nom = "Domingo"
+            dom_ord = round(min(h_net, base_fila), 2)
+            he_dom = round(max(0.0, h_net - base_fila), 2)
+            tipo_nom = "Domingo (½)" if es_mj else "Domingo"
         else:
-            j_ord = round(min(h_net, jornada_base), 2)
-            bal_he_ord = round(h_net - jornada_base, 2)
-            tipo_nom = "Ordinario"
+            j_ord = round(min(h_net, base_fila), 2)
+            bal_he_ord = round(h_net - base_fila, 2)
+            tipo_nom = "Ordinario (½)" if es_mj else "Ordinario"
 
         ced = _limpiar_texto_id(r["Cédula"])
         det_rows.append({
@@ -1177,7 +1207,13 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
     ):
         dias_unicos = sorted(grupo["Día"].unique().tolist())
         dias_str = ",".join(str(d) for d in dias_unicos)
-        cant_dias = len(dias_unicos)
+
+        # Cada fecha aporta 0.5 día si solo tiene Media Jornada, o 1.0 día si es jornada completa
+        cant_dias = 0.0
+        for _, g_fecha in grupo.groupby("Fecha"):
+            pesos_f = g_fecha["Observación / Soporte"].apply(lambda o: 0.5 if _es_media_jornada(o) else 1.0)
+            cant_dias += min(1.0, float(pesos_f.sum()))
+        cant_dias = round(cant_dias, 2)
 
         dias_df = len(grupo[grupo["Tipo Día"] == "Domingo / Festivo"])
         horas_df = round(grupo[grupo["Tipo Día"] == "Domingo / Festivo"]["Horas Netas"].sum(), 2)
@@ -1197,12 +1233,25 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
             t_dia, t_he, t_df_dia, t_df_hora, t_hora_base, obs_tarifa = 173000.0, 25800.0, 0.0, 28900.0, 0.0, ""
 
         es_basico = _es_tarifa_basico_mensual(obs_tarifa, vehiculo)
-        dias_a_cobrar = 15 if (es_basico and cant_dias >= 10) else cant_dias
+        dias_a_cobrar = 15.0 if (es_basico and cant_dias >= 10) else cant_dias
 
         g_ord = grupo[grupo["Tipo Día"] != "Domingo / Festivo"]
         g_df = grupo[grupo["Tipo Día"] == "Domingo / Festivo"]
-        bal_he_ord = round((g_ord["Horas Netas"] - jornada_base).sum(), 2) if not g_ord.empty else 0.0
-        he_df_exceso = round((g_df["Horas Netas"] - jornada_base).clip(lower=0.0).sum(), 2) if not g_df.empty else 0.0
+
+        def _base_fila_obs(obs_val):
+            return round(jornada_base / 2.0, 2) if _es_media_jornada(obs_val) else jornada_base
+
+        if not g_ord.empty:
+            bases_ord = g_ord["Observación / Soporte"].apply(_base_fila_obs)
+            bal_he_ord = round((g_ord["Horas Netas"] - bases_ord).sum(), 2)
+        else:
+            bal_he_ord = 0.0
+
+        if not g_df.empty:
+            bases_df = g_df["Observación / Soporte"].apply(_base_fila_obs)
+            he_df_exceso = round((g_df["Horas Netas"] - bases_df).clip(lower=0.0).sum(), 2)
+        else:
+            he_df_exceso = 0.0
 
         if t_dia == 0 and t_hora_base > 0:
             he_total = 0.0
@@ -1358,105 +1407,144 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
             })
             continue
 
-        cant_dias = int(row["Cant. Días"])
+        cant_dias = round(float(row["Cant. Días"]), 2)
         he_tot = round(float(row["Horas Extras"]), 2)
         h_df_tot = round(float(row["Horas Dom/Fest"]), 2)
+        es_van_dom_a_dom = (t_df_dia == 0 and t_df_hora == 0)
 
-        if t_df_dia == 0 and t_df_hora == 0:
-            if cant_dias > 0:
-                filas_v1.append({
-                    "FECHA DEL SERVICIO": fecha_servicio_gral,
-                    "QUINCENA": q_larga,
-                    "SEDE": sede,
-                    "COLABORADOR": mensajero,
-                    "TIPO DE SERVICIO": tipo_serv,
-                    "DETALLE": det_dia,
-                    "CANTIDAD": cant_dias,
-                    "VR UNIDAD": t_dia,
-                    "OBSERVACIÓN CAÑAVERAL": obs_can,
-                    "RESPUESTA SERGEM": resp_sg,
-                    "ESTADO AUDITORÍA": est_aud,
-                })
-            if he_tot > 0:
-                filas_v1.append({
-                    "FECHA DEL SERVICIO": fecha_servicio_gral,
-                    "QUINCENA": q_larga,
-                    "SEDE": sede,
-                    "COLABORADOR": mensajero,
-                    "TIPO DE SERVICIO": tipo_serv,
-                    "DETALLE": "Horas Extras",
-                    "CANTIDAD": he_tot,
-                    "VR UNIDAD": t_he,
-                    "OBSERVACIÓN CAÑAVERAL": "",
-                    "RESPUESTA SERGEM": "",
-                    "ESTADO AUDITORÍA": est_aud,
-                })
-        else:
-            if cant_dias > 0:
-                filas_v1.append({
-                    "FECHA DEL SERVICIO": fecha_servicio_gral,
-                    "QUINCENA": q_larga,
-                    "SEDE": sede,
-                    "COLABORADOR": mensajero,
-                    "TIPO DE SERVICIO": tipo_serv,
-                    "DETALLE": det_dia,
-                    "CANTIDAD": cant_dias,
-                    "VR UNIDAD": t_dia,
-                    "OBSERVACIÓN CAÑAVERAL": obs_can,
-                    "RESPUESTA SERGEM": resp_sg,
-                    "ESTADO AUDITORÍA": est_aud,
-                })
+        # 1) Días base: separar automáticamente días completos vs. medias jornadas (AM/PM) con sus fechas exactas
+        if cant_dias > 0:
+            if not es_basico and not sub_d.empty:
+                mask_mj = sub_d["Observación / Soporte"].apply(_es_media_jornada)
+                sub_mj = sub_d[mask_mj].sort_values(by="Fecha")
+                sub_full = sub_d[~mask_mj]
+            else:
+                sub_mj = pd.DataFrame()
+                sub_full = pd.DataFrame()
 
-            if he_tot > 0:
-                filas_v1.append({
-                    "FECHA DEL SERVICIO": fecha_servicio_gral,
-                    "QUINCENA": q_larga,
-                    "SEDE": sede,
-                    "COLABORADOR": mensajero,
-                    "TIPO DE SERVICIO": tipo_serv,
-                    "DETALLE": "Horas Extras",
-                    "CANTIDAD": he_tot,
-                    "VR UNIDAD": t_he,
-                    "OBSERVACIÓN CAÑAVERAL": "",
-                    "RESPUESTA SERGEM": "",
-                    "ESTADO AUDITORÍA": est_aud,
-                })
-
-            if h_df_tot > 0 and t_df_hora > 0:
-                if not sub_d.empty:
-                    sub_df = sub_d[sub_d["Tipo Día"] == "Domingo / Festivo"].sort_values(by="Fecha")
-                    for _, rdf in sub_df.iterrows():
-                        f_dt = datetime.strptime(str(rdf["Fecha"]), "%Y-%m-%d")
-                        dia_sem_min = str(rdf["Día Semana"]).lower()
-                        mes_f = MESES_NOMBRES.get(f"{f_dt.month:02d}", mes_largo)
-                        f_df_txt = f"{dia_sem_min}, {f_dt.day} de {mes_f} de {f_dt.year}"
-                        filas_v1.append({
-                            "FECHA DEL SERVICIO": f_df_txt,
-                            "QUINCENA": q_larga,
-                            "SEDE": sede,
-                            "COLABORADOR": mensajero,
-                            "TIPO DE SERVICIO": tipo_serv,
-                            "DETALLE": f"Valor Hora Dominical {vehiculo}",
-                            "CANTIDAD": round(float(rdf["Horas Netas"]), 2),
-                            "VR UNIDAD": t_df_hora,
-                            "OBSERVACIÓN CAÑAVERAL": "",
-                            "RESPUESTA SERGEM": "",
-                            "ESTADO AUDITORÍA": est_aud,
-                        })
-                else:
+            if not sub_mj.empty:
+                # Días completos (excluyendo fechas que solo tuvieron media jornada)
+                fechas_full = sorted(sub_full["Día"].unique().tolist()) if not sub_full.empty else []
+                if fechas_full:
+                    f_full_txt = f"{','.join(str(x) for x in fechas_full)} de {mes_largo} de {anio}" if mes_largo else ",".join(str(x) for x in fechas_full)
                     filas_v1.append({
-                        "FECHA DEL SERVICIO": fecha_servicio_gral,
+                        "FECHA DEL SERVICIO": f_full_txt,
+                        "QUINCENA": q_larga,
+                        "SEDE": sede,
+                        "COLABORADOR": mensajero,
+                        "TIPO DE SERVICIO": tipo_serv,
+                        "DETALLE": det_dia,
+                        "CANTIDAD": len(fechas_full),
+                        "VR UNIDAD": t_dia,
+                        "OBSERVACIÓN CAÑAVERAL": obs_can,
+                        "RESPUESTA SERGEM": resp_sg,
+                        "ESTADO AUDITORÍA": est_aud,
+                    })
+
+                # Una línea por cada Media Jornada con su fecha exacta y turno (AM / PM)
+                fechas_full_set = set(sub_full["Fecha"].unique().tolist()) if not sub_full.empty else set()
+                for _, rmj in sub_mj.iterrows():
+                    if str(rmj["Fecha"]) in fechas_full_set:
+                        continue
+                    f_dt = datetime.strptime(str(rmj["Fecha"]), "%Y-%m-%d")
+                    dia_sem_min = str(rmj["Día Semana"]).lower()
+                    mes_f = MESES_NOMBRES.get(f"{f_dt.month:02d}", mes_largo)
+                    f_mj_txt = f"{dia_sem_min}, {f_dt.day} de {mes_f} de {f_dt.year}"
+                    etq_mj = _etiqueta_media_jornada(rmj.get("Observación / Soporte", ""))
+                    det_mj = f"Media Jornada {etq_mj} ({vehiculo})".strip()
+                    filas_v1.append({
+                        "FECHA DEL SERVICIO": f_mj_txt,
+                        "QUINCENA": q_larga,
+                        "SEDE": sede,
+                        "COLABORADOR": mensajero,
+                        "TIPO DE SERVICIO": tipo_serv,
+                        "DETALLE": det_mj,
+                        "CANTIDAD": 0.5,
+                        "VR UNIDAD": t_dia,
+                        "OBSERVACIÓN CAÑAVERAL": obs_can if not fechas_full else "",
+                        "RESPUESTA SERGEM": resp_sg if not fechas_full else f"Media jornada {etq_mj} ({rmj['Ingreso']}-{rmj['Salida Turno']})",
+                        "ESTADO AUDITORÍA": est_aud,
+                    })
+            else:
+                filas_v1.append({
+                    "FECHA DEL SERVICIO": fecha_servicio_gral,
+                    "QUINCENA": q_larga,
+                    "SEDE": sede,
+                    "COLABORADOR": mensajero,
+                    "TIPO DE SERVICIO": tipo_serv,
+                    "DETALLE": det_dia,
+                    "CANTIDAD": cant_dias,
+                    "VR UNIDAD": t_dia,
+                    "OBSERVACIÓN CAÑAVERAL": obs_can,
+                    "RESPUESTA SERGEM": resp_sg,
+                    "ESTADO AUDITORÍA": est_aud,
+                })
+
+        # 2) Horas Extras: mostrar SOLO los días exactos donde el colaborador generó horas extras (>0)
+        if he_tot > 0:
+            if not sub_d.empty:
+                if es_van_dom_a_dom:
+                    sub_he = sub_d[sub_d["Horas Extras"] > 0]
+                else:
+                    sub_he = sub_d[(sub_d["Tipo Día"] != "Domingo / Festivo") & (sub_d["Horas Extras"] > 0)]
+                d_he_list = sorted(sub_he["Día"].unique().tolist())
+                if d_he_list:
+                    fecha_he_txt = f"{','.join(str(x) for x in d_he_list)} de {mes_largo} de {anio}" if mes_largo else ",".join(str(x) for x in d_he_list)
+                else:
+                    fecha_he_txt = fecha_servicio_gral
+            else:
+                fecha_he_txt = fecha_servicio_gral
+
+            filas_v1.append({
+                "FECHA DEL SERVICIO": fecha_he_txt,
+                "QUINCENA": q_larga,
+                "SEDE": sede,
+                "COLABORADOR": mensajero,
+                "TIPO DE SERVICIO": tipo_serv,
+                "DETALLE": "Horas Extras",
+                "CANTIDAD": he_tot,
+                "VR UNIDAD": t_he,
+                "OBSERVACIÓN CAÑAVERAL": "",
+                "RESPUESTA SERGEM": "",
+                "ESTADO AUDITORÍA": est_aud,
+            })
+
+        # 3) Recargo Dominical / Festivo (con fecha exacta de cada domingo o festivo)
+        if not es_van_dom_a_dom and h_df_tot > 0 and t_df_hora > 0:
+            if not sub_d.empty:
+                sub_df = sub_d[sub_d["Tipo Día"] == "Domingo / Festivo"].sort_values(by="Fecha")
+                for _, rdf in sub_df.iterrows():
+                    f_dt = datetime.strptime(str(rdf["Fecha"]), "%Y-%m-%d")
+                    dia_sem_min = str(rdf["Día Semana"]).lower()
+                    mes_f = MESES_NOMBRES.get(f"{f_dt.month:02d}", mes_largo)
+                    f_df_txt = f"{dia_sem_min}, {f_dt.day} de {mes_f} de {f_dt.year}"
+                    filas_v1.append({
+                        "FECHA DEL SERVICIO": f_df_txt,
                         "QUINCENA": q_larga,
                         "SEDE": sede,
                         "COLABORADOR": mensajero,
                         "TIPO DE SERVICIO": tipo_serv,
                         "DETALLE": f"Valor Hora Dominical {vehiculo}",
-                        "CANTIDAD": h_df_tot,
+                        "CANTIDAD": round(float(rdf["Horas Netas"]), 2),
                         "VR UNIDAD": t_df_hora,
                         "OBSERVACIÓN CAÑAVERAL": "",
                         "RESPUESTA SERGEM": "",
                         "ESTADO AUDITORÍA": est_aud,
                     })
+            else:
+                filas_v1.append({
+                    "FECHA DEL SERVICIO": fecha_servicio_gral,
+                    "QUINCENA": q_larga,
+                    "SEDE": sede,
+                    "COLABORADOR": mensajero,
+                    "TIPO DE SERVICIO": tipo_serv,
+                    "DETALLE": f"Valor Hora Dominical {vehiculo}",
+                    "CANTIDAD": h_df_tot,
+                    "VR UNIDAD": t_df_hora,
+                    "OBSERVACIÓN CAÑAVERAL": "",
+                    "RESPUESTA SERGEM": "",
+                    "ESTADO AUDITORÍA": est_aud,
+                })
 
     return filas_v1
 
@@ -2134,8 +2222,16 @@ def dialogo_confirmar_turno(registro_pendiente: dict):
         if he_val > 0
         else (f"{he_val:.2f} h (Faltante a compensar)" if he_val < 0 else "0.00 h")
     )
+    obs_reg = str(registro_pendiente.get("Observación / Soporte", ""))
+    es_mj = _es_media_jornada(obs_reg)
+    etq_mj = _etiqueta_media_jornada(obs_reg)
     es_derecho = registro_pendiente["Salida Almuerzo"] == registro_pendiente["Regreso Almuerzo"]
-    texto_almuerzo = "**Turno derecho (sin almuerzo)**" if es_derecho else f"`{registro_pendiente['Salida Almuerzo']}` a `{registro_pendiente['Regreso Almuerzo']}`"
+    if es_mj:
+        texto_almuerzo = f"**Media Jornada {etq_mj} (0.5 día — sin almuerzo)**"
+    elif es_derecho:
+        texto_almuerzo = "**Turno derecho (sin almuerzo)**"
+    else:
+        texto_almuerzo = f"`{registro_pendiente['Salida Almuerzo']}` a `{registro_pendiente['Regreso Almuerzo']}`"
 
     st.markdown(
         f"""
@@ -2221,17 +2317,34 @@ def render_vista_trabajador():
         sede_turno = cs1.selectbox("📍 Sede Cañaveral atendida hoy:", sedes_canaveral, index=idx_sede_def)
         vehiculo_turno = cs2.selectbox("🚚 Vehículo utilizado hoy:", vehiculos_disp, index=idx_veh_def)
 
-        turno_derecho = st.checkbox(
-            "⏱️ Turno derecho (sin hora de almuerzo)",
-            value=False,
-            key="chk_turno_derecho_trab",
+        modalidad_turno = st.selectbox(
+            "⏱️ Modalidad de jornada:",
+            [
+                "Jornada Completa (con almuerzo)",
+                "Jornada Completa — Turno derecho (sin almuerzo)",
+                "Media Jornada AM (0.5 día — sin almuerzo)",
+                "Media Jornada PM (0.5 día — sin almuerzo)",
+            ],
+            key="sel_modalidad_trab",
         )
+        es_mj_am = modalidad_turno.startswith("Media Jornada AM")
+        es_mj_pm = modalidad_turno.startswith("Media Jornada PM")
+        es_media_j = es_mj_am or es_mj_pm
+        turno_derecho = es_media_j or ("Turno derecho" in modalidad_turno)
+
         if es_df_sel and not turno_derecho:
-            st.caption("💡 Hoy es Domingo/Festivo: si trabajaste corrido sin salir a almuerzo, marca la casilla de arriba.")
+            st.caption("💡 Hoy es Domingo/Festivo: si trabajaste corrido sin salir a almuerzo, selecciona **Turno derecho** o **Media Jornada**.")
+
+        if es_mj_am:
+            def_ing, def_sal = time(8, 0), time(11, 30)
+        elif es_mj_pm:
+            def_ing, def_sal = time(14, 0), time(17, 30)
+        else:
+            def_ing, def_sal = time(7, 0), time(16, 30)
 
         c1, c2 = st.columns(2)
-        h_ing = c1.time_input("1. Hora de Ingreso:", value=time(7, 0))
-        h_sal = c2.time_input("4. Salida de Turno:", value=time(16, 30))
+        h_ing = c1.time_input("1. Hora de Ingreso:", value=def_ing, key=f"t_ing_{modalidad_turno}")
+        h_sal = c2.time_input("4. Salida de Turno:", value=def_sal, key=f"t_sal_{modalidad_turno}")
 
         if turno_derecho:
             h_sal_alm = time(0, 0)
@@ -2244,23 +2357,33 @@ def render_vista_trabajador():
         es_ph = es_esquema_por_hora(sede_turno, vehiculo_turno)
         calc = calcular_jornada_automatica(
             fecha_op, h_ing, h_sal_alm, h_reg_alm, h_sal,
-            st.session_state.jornada_base, por_hora=es_ph, sin_almuerzo=turno_derecho
+            st.session_state.jornada_base, por_hora=es_ph,
+            sin_almuerzo=turno_derecho, media_jornada=es_media_j,
         )
 
+        base_lbl = f"{calc['base_efectiva']:.1f}h"
         if es_ph:
-            detalle_extra = "⏱️ Esquema 100% por hora (sin faltante ni extras sobre base 7h)"
+            detalle_extra = "⏱️ Esquema 100% por hora (sin faltante ni extras sobre base)"
         elif calc["es_dom_fest"]:
             detalle_extra = f"🌟 Recargo Dom/Fest: **{calc['horas_recargo_df']:.2f} h** (sin descuento de tiempo)"
         elif calc["horas_extras"] > 0:
-            detalle_extra = f"⚡ Horas extras: **+{calc['horas_extras']:.2f} h**"
+            detalle_extra = f"⚡ Horas extras (sobre {base_lbl}): **+{calc['horas_extras']:.2f} h**"
         elif calc["horas_extras"] < 0:
-            detalle_extra = f"⚖️ Faltante para 7h: **{calc['horas_extras']:.2f} h** (se compensa con extras)"
+            detalle_extra = f"⚖️ Faltante para {base_lbl}: **{calc['horas_extras']:.2f} h** (se compensa con extras)"
         else:
-            detalle_extra = "✅ Jornada completa (0.00 h extras)"
+            detalle_extra = f"✅ Jornada completa ({base_lbl} | 0.00 h extras)"
 
-        lbl_alm = "Turno derecho (0 min)" if calc["sin_almuerzo"] else f"{calc['min_almuerzo']} min"
+        if es_mj_am:
+            lbl_alm = "Media Jornada AM (0.5 día | 0 min almuerzo)"
+        elif es_mj_pm:
+            lbl_alm = "Media Jornada PM (0.5 día | 0 min almuerzo)"
+        elif calc["sin_almuerzo"]:
+            lbl_alm = "Turno derecho (0 min almuerzo)"
+        else:
+            lbl_alm = f"{calc['min_almuerzo']} min"
+
         st.info(
-            f"📅 **{calc['dia_semana']} ({calc['tipo_dia']})** — Almuerzo descontado: **{lbl_alm}**  \n"
+            f"📅 **{calc['dia_semana']} ({calc['tipo_dia']})** — {lbl_alm}  \n"
             f"⏱️ Horas netas productivas: **{calc['horas_netas']:.2f} h** | {detalle_extra}  \n"
             f"🌙 Franja nocturna (control interno nómina): **{calc['horas_nocturnas']:.2f} h**"
         )
@@ -2282,7 +2405,16 @@ def render_vista_trabajador():
                 if calc["horas_netas"] <= 0:
                     st.error("Verifica las horas digitadas: el total de horas netas debe ser mayor a 0.")
                 else:
-                    obs_final = obs_txt.strip() if obs_txt.strip() else ("Turno derecho sin almuerzo" if turno_derecho else "Sin novedad")
+                    obs_limpia = obs_txt.strip()
+                    if es_mj_am:
+                        obs_final = f"[MEDIA JORNADA AM] {obs_limpia}".strip()
+                    elif es_mj_pm:
+                        obs_final = f"[MEDIA JORNADA PM] {obs_limpia}".strip()
+                    elif turno_derecho:
+                        obs_final = obs_limpia if obs_limpia else "Turno derecho sin almuerzo"
+                    else:
+                        obs_final = obs_limpia if obs_limpia else "Sin novedad"
+
                     registro_pendiente = {
                         "ID_Reg": generar_siguiente_id_registro(),
                         "Fecha": fecha_str,
@@ -2693,6 +2825,7 @@ def render_tab_prefactura(modo_auditor=False):
         hide_index=True,
         num_rows="fixed",
         column_config={
+            "Cant. Días": st.column_config.NumberColumn(format="%.1f"),
             "Valor Liquidado ($)": st.column_config.NumberColumn(format="$ %d"),
             "Horas Extras": st.column_config.NumberColumn(format="%.2f"),
             "Horas Dom/Fest": st.column_config.NumberColumn(format="%.2f"),
@@ -2949,7 +3082,8 @@ def render_tab_estadisticas_dias():
             return 0.0
         if (str(row["Sede"]).strip(), str(row["Vehículo"]).strip()) in set_ph:
             return 0.0
-        return round(max(0.0, jornada_base - float(row["Horas Netas"])), 2)
+        base_f = round(jornada_base / 2.0, 2) if _es_media_jornada(row.get("Observación / Soporte", "")) else jornada_base
+        return round(max(0.0, base_f - float(row["Horas Netas"])), 2)
 
     df_reg["HE_Reales"] = df_reg["Horas Extras"].clip(lower=0.0)
     df_reg["Faltantes_Ord"] = df_reg.apply(_calc_faltante_real, axis=1)
@@ -3245,11 +3379,20 @@ def render_tab_digitacion_rapida():
     sedes_canaveral = sorted(st.session_state.tarifas["Sede"].unique().tolist()) or ["Buenos Aires", "Calle 34", "Cra. 1"]
     vehiculos_disp = sorted(st.session_state.tarifas["Vehículo"].unique().tolist()) or ["Moto", "Van", "Shopper", "Moto Carguero"]
 
-    turno_derecho_adm = st.checkbox(
-        "⏱️ Turno derecho (sin hora de almuerzo)",
-        value=False,
-        key="adm_turno_derecho",
+    modalidad_adm = st.selectbox(
+        "⏱️ Modalidad de jornada:",
+        [
+            "Jornada Completa (con almuerzo)",
+            "Jornada Completa — Turno derecho (sin almuerzo)",
+            "Media Jornada AM (0.5 día — sin almuerzo)",
+            "Media Jornada PM (0.5 día — sin almuerzo)",
+        ],
+        key="adm_modalidad_jornada",
     )
+    es_mj_am_adm = modalidad_adm.startswith("Media Jornada AM")
+    es_mj_pm_adm = modalidad_adm.startswith("Media Jornada PM")
+    es_media_j_adm = es_mj_am_adm or es_mj_pm_adm
+    turno_derecho_adm = es_media_j_adm or ("Turno derecho" in modalidad_adm)
 
     with st.form("form_digitacion_admin", clear_on_submit=False):
         sel_label = st.selectbox("Selecciona el Mensajero:", list(opciones_pers.keys()))
@@ -3258,10 +3401,16 @@ def render_tab_digitacion_rapida():
         veh_adm = cs2.selectbox("🚚 Vehículo:", vehiculos_disp)
 
         if turno_derecho_adm:
+            if es_mj_am_adm:
+                d_in, d_out = time(8, 0), time(11, 30)
+            elif es_mj_pm_adm:
+                d_in, d_out = time(14, 0), time(17, 30)
+            else:
+                d_in, d_out = time(9, 0), time(15, 0)
             c1, c2, c3 = st.columns(3)
             f_turno = c1.date_input("Fecha:", value=hoy_colombia(), key="adm_f_turno")
-            h_in = c2.time_input("Ingreso:", value=time(9, 0), key="adm_h_in")
-            h_out = c3.time_input("Salida Turno:", value=time(15, 0), key="adm_h_out")
+            h_in = c2.time_input("Ingreso:", value=d_in, key=f"adm_h_in_{modalidad_adm}")
+            h_out = c3.time_input("Salida Turno:", value=d_out, key=f"adm_h_out_{modalidad_adm}")
             h_sa = time(0, 0)
             h_ra = time(0, 0)
         else:
@@ -3285,9 +3434,18 @@ def render_tab_digitacion_rapida():
                 es_ph = es_esquema_por_hora(sede_adm, veh_adm)
                 calc = calcular_jornada_automatica(
                     f_turno, h_in, h_sa, h_ra, h_out,
-                    st.session_state.jornada_base, por_hora=es_ph, sin_almuerzo=turno_derecho_adm
+                    st.session_state.jornada_base, por_hora=es_ph,
+                    sin_almuerzo=turno_derecho_adm, media_jornada=es_media_j_adm,
                 )
-                obs_final_adm = obs_adm.strip() if obs_adm.strip() else ("Turno derecho | Cargado por Administración" if turno_derecho_adm else "Cargado por Administración")
+                obs_limp_adm = obs_adm.strip()
+                if es_mj_am_adm:
+                    obs_final_adm = f"[MEDIA JORNADA AM] {obs_limp_adm}".strip()
+                elif es_mj_pm_adm:
+                    obs_final_adm = f"[MEDIA JORNADA PM] {obs_limp_adm}".strip()
+                elif turno_derecho_adm:
+                    obs_final_adm = obs_limp_adm if obs_limp_adm else "Turno derecho | Cargado por Administración"
+                else:
+                    obs_final_adm = obs_limp_adm if obs_limp_adm else "Cargado por Administración"
                 fila = {
                     "ID_Reg": generar_siguiente_id_registro(),
                     "Fecha": f_str,
@@ -3363,8 +3521,8 @@ else:
 
         st.divider()
         st.info(
-            "⏱️ **Reglas vigentes:** Jornada base de **7.0 h productivas**, soporte de **turno derecho**, "
-            "días completos + recargo Dom/Fest, básico quincenal automático e **históricos protegidos**."
+            "⏱️ **Reglas vigentes:** Jornada base **7.0 h** (o **3.5 h** en media jornada AM/PM), "
+            "turno derecho, fechas exactas de novedades en Excel e **históricos protegidos**."
         )
         st.caption("Desarrollado por **Gestión Logik**")
 
