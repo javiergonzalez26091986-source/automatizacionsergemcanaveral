@@ -1,4 +1,5 @@
 import base64
+import calendar
 import io
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -15,7 +16,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.34_kpis_dinamicos_y_cortes_multiseleccion"
+SCHEMA_VERSION = "v3.35_ultimo_dia_real_quincena"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -1117,7 +1118,8 @@ def calcular_jornada_automatica(
 def obtener_quincena_label(fecha_str: str) -> str:
     dt = datetime.strptime(fecha_str, "%Y-%m-%d")
     meses = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"]
-    rango = "01-15" if dt.day <= 15 else "16-31"
+    ultimo_dia = calendar.monthrange(dt.year, dt.month)[1]
+    rango = "01-15" if dt.day <= 15 else f"16-{ultimo_dia}"
     return f"{rango} {meses[dt.month - 1]} {dt.year}"
 
 
