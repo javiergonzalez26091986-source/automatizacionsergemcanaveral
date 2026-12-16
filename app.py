@@ -15,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.31_fix_excel_normalizacion_diaria"
+SCHEMA_VERSION = "v3.32_preservar_filas_directas_prefactura"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -1525,7 +1525,31 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
                 "Estado Auditoría": est_aud,
             }
         )
-    return pd.DataFrame(filas, columns=COLS_PREFACTURA)
+
+    df_calc = pd.DataFrame(filas, columns=COLS_PREFACTURA)
+
+    # Preservar filas cargadas manualmente en Prefactura (sin marcaciones diarias aprobadas que las reemplacen)
+    if not df_prev_pref.empty:
+        claves_calc = set(
+            zip(
+                df_calc["Quincena"].astype(str).str.strip(),
+                df_calc["Sede"].astype(str).str.strip(),
+                df_calc["Cédula"].apply(_limpiar_texto_id),
+                df_calc["Vehículo"].astype(str).str.strip(),
+            )
+        )
+        for _, r_prev in df_prev_pref.iterrows():
+            resp_p = str(r_prev.get("Respuesta / Ajuste SERGEM", "") or "")
+            k_prev = (
+                str(r_prev.get("Quincena", "")).strip(),
+                str(r_prev.get("Sede", "")).strip(),
+                _limpiar_texto_id(r_prev.get("Cédula", "")),
+                str(r_prev.get("Vehículo", "")).strip(),
+            )
+            if k_prev[0] and k_prev not in claves_calc and "Liquidado directo en Prefactura" in resp_p:
+                df_calc = pd.concat([df_calc, pd.DataFrame([r_prev[COLS_PREFACTURA].to_dict()])], ignore_index=True)
+
+    return df_calc
 
 
 # ==============================================================================
