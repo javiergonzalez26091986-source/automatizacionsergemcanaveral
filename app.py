@@ -2182,6 +2182,400 @@ def _escribir_hoja_resumen_ejecutivo(
     ws.freeze_panes = "A4"
 
 
+def _escribir_hoja_desglose_otros(
+    wb,
+    df_pref_otros: pd.DataFrame,
+    sub_row_otros: int,
+    periodo_txt: str,
+):
+    ws = wb.create_sheet(title="DESGLOSE_OTROS", index=1)
+    ws.views.sheetView[0].showGridLines = True
+
+    thin_gray = Side(style="thin", color="CBD5E0")
+    med_navy = Side(style="medium", color="0F2942")
+    border_cell = Border(left=thin_gray, right=thin_gray, top=thin_gray, bottom=thin_gray)
+    border_total = Border(left=thin_gray, right=thin_gray, top=med_navy, bottom=med_navy)
+
+    fill_navy = PatternFill(start_color="0F2942", end_color="0F2942", fill_type="solid")
+    fill_banner_sub = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
+    fill_zebra = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    fill_sub = PatternFill(start_color="EBF8FF", end_color="EBF8FF", fill_type="solid")
+
+    ws.row_dimensions[1].height = 40
+    ws.merge_cells("B1:E1")
+    ws["B1"] = "DESGLOSE POR SEDE — PRE-FACTURA OTROS"
+    ws["B1"].font = Font(name="Calibri", size=13, bold=True, color="0F2942")
+    ws["B1"].alignment = Alignment(horizontal="center", vertical="center")
+
+    if RUTA_LOGO_SERGEM and RUTA_LOGO_SERGEM.exists():
+        try:
+            img_top = XLImage(str(RUTA_LOGO_SERGEM))
+            img_top.height = 40
+            img_top.width = 112
+            ws.add_image(img_top, "A1")
+        except Exception:
+            ws["A1"] = "SERGEM S.A.S."
+            ws["A1"].font = Font(name="Calibri", size=11, bold=True, color="D32F2F")
+    else:
+        ws["A1"] = "SERGEM S.A.S."
+        ws["A1"].font = Font(name="Calibri", size=11, bold=True, color="D32F2F")
+
+    ws.row_dimensions[2].height = 22
+    ws.merge_cells("A2:E2")
+    ws["A2"] = (
+        f"PROVEEDOR: SERGEM MENSAJERÍA S.A.S. (NIT 900.561.833-1)  |  "
+        f"CORTE: {periodo_txt}  |  Fuente: PRE-FACTURA OTROS"
+    )
+    ws["A2"].font = Font(name="Calibri", size=9.5, italic=True, color="334155")
+    ws["A2"].fill = fill_banner_sub
+    ws["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+
+    ws.row_dimensions[4].height = 24
+    ws.merge_cells("A4:E4")
+    ws["A4"] = "CONSOLIDADO DE TODAS LAS SEDES INCLUIDAS EN OTROS"
+    ws["A4"].font = Font(name="Calibri", size=11, bold=True, color="0F2942")
+    ws["A4"].alignment = Alignment(horizontal="left", vertical="center")
+
+    headers = ["SEDE", "CONCEPTOS", "COLABORADORES", "SUB-TOTAL ($)", "% PARTICIPACIÓN"]
+    ws.row_dimensions[5].height = 25
+    for c_idx, h_txt in enumerate(headers, start=1):
+        c = ws.cell(row=5, column=c_idx, value=h_txt)
+        c.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+        c.fill = fill_navy
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = border_cell
+
+    sedes_otros = (
+        sorted(df_pref_otros["Sede"].dropna().astype(str).str.strip().unique().tolist())
+        if not df_pref_otros.empty
+        else []
+    )
+    last_data_row = max(4, sub_row_otros - 1)
+    start_r = 6
+    tot_r = start_r + len(sedes_otros)
+
+    for idx_s, sede in enumerate(sedes_otros):
+        r = start_r + idx_s
+        ws.row_dimensions[r].height = 22
+        sub_s = df_pref_otros[df_pref_otros["Sede"].astype(str).str.strip() == sede]
+        colab_s = int(sub_s["Cédula"].nunique())
+
+        ws.cell(row=r, column=1, value=sede).alignment = Alignment(horizontal="left", vertical="center")
+
+        c_lin = ws.cell(
+            row=r,
+            column=2,
+            value=f"=COUNTIF('PRE-FACTURA OTROS'!$C$4:$C${last_data_row}, A{r})" if sub_row_otros > 4 else 0,
+        )
+        c_lin.alignment = Alignment(horizontal="center", vertical="center")
+        c_lin.number_format = "#,##0"
+
+        c_col = ws.cell(row=r, column=3, value=colab_s)
+        c_col.alignment = Alignment(horizontal="center", vertical="center")
+        c_col.number_format = "#,##0"
+
+        c_val = ws.cell(
+            row=r,
+            column=4,
+            value=(
+                f"=SUMIF('PRE-FACTURA OTROS'!$C$4:$C${last_data_row}, A{r}, 'PRE-FACTURA OTROS'!$I$4:$I${last_data_row})"
+                if sub_row_otros > 4
+                else 0
+            ),
+        )
+        c_val.alignment = Alignment(horizontal="right", vertical="center")
+        c_val.number_format = '"$"#,##0'
+
+        c_pct = ws.cell(row=r, column=5, value=f"=IF($D${tot_r}>0, D{r}/$D${tot_r}, 0)")
+        c_pct.alignment = Alignment(horizontal="center", vertical="center")
+        c_pct.number_format = "0.0%"
+
+        for c_i in range(1, 6):
+            cell_i = ws.cell(row=r, column=c_i)
+            cell_i.font = Font(name="Calibri", size=10, bold=(c_i == 4), color="0F2942" if c_i == 4 else "1A202C")
+            cell_i.border = border_cell
+            if idx_s % 2 == 1:
+                cell_i.fill = fill_zebra
+
+    ws.row_dimensions[tot_r].height = 26
+    ws.cell(row=tot_r, column=1, value="TOTAL PRE-FACTURA OTROS").alignment = Alignment(horizontal="left", vertical="center")
+    c_t_lin = ws.cell(row=tot_r, column=2, value=f"=SUM(B{start_r}:B{tot_r - 1})" if sedes_otros else 0)
+    c_t_lin.alignment = Alignment(horizontal="center", vertical="center")
+    c_t_lin.number_format = "#,##0"
+
+    c_t_col = ws.cell(row=tot_r, column=3, value=int(df_pref_otros["Cédula"].nunique()) if not df_pref_otros.empty else 0)
+    c_t_col.alignment = Alignment(horizontal="center", vertical="center")
+    c_t_col.number_format = "#,##0"
+
+    c_t_val = ws.cell(row=tot_r, column=4, value=f"=SUM(D{start_r}:D{tot_r - 1})" if sedes_otros else 0)
+    c_t_val.alignment = Alignment(horizontal="right", vertical="center")
+    c_t_val.number_format = '"$"#,##0'
+
+    c_t_pct = ws.cell(row=tot_r, column=5, value=f"=SUM(E{start_r}:E{tot_r - 1})" if sedes_otros else 0)
+    c_t_pct.alignment = Alignment(horizontal="center", vertical="center")
+    c_t_pct.number_format = "0.0%"
+
+    for c_i in range(1, 6):
+        c = ws.cell(row=tot_r, column=c_i)
+        c.font = Font(name="Calibri", size=11, bold=True, color="0F2942")
+        c.fill = fill_sub
+        c.border = border_total
+
+    if len(sedes_otros) > 0:
+        chart = BarChart()
+        chart.type = "col"
+        chart.style = 10
+        chart.title = "Desglose por Sede — OTROS ($ COP)"
+        chart.y_axis.title = "Valor ($)"
+        chart.x_axis.title = "Sede"
+        data_ref = Reference(ws, min_col=4, min_row=5, max_row=tot_r - 1)
+        cats_ref = Reference(ws, min_col=1, min_row=6, max_row=tot_r - 1)
+        chart.add_data(data_ref, titles_from_data=True)
+        chart.set_categories(cats_ref)
+        chart.legend = None
+        chart.width = 18
+        chart.height = 11.5
+        if chart.series:
+            chart.series[0].graphicalProperties.solidFill = "1E4E79"
+        ws.add_chart(chart, "G4")
+
+    for idx, w in enumerate([30, 14, 16, 20, 18], start=1):
+        ws.column_dimensions[get_column_letter(idx)].width = w
+    ws.freeze_panes = "A4"
+
+
+def _escribir_hoja_resumen_demas_sedes(
+    wb,
+    resumen_grupos: list[dict],
+    df_pref_demas: pd.DataFrame,
+    periodo_txt: str,
+):
+    ws = wb.create_sheet(title="RESUMEN_DEMAS_SEDES", index=2)
+    ws.views.sheetView[0].showGridLines = True
+
+    thin_gray = Side(style="thin", color="CBD5E0")
+    med_navy = Side(style="medium", color="0F2942")
+    border_cell = Border(left=thin_gray, right=thin_gray, top=thin_gray, bottom=thin_gray)
+    border_total = Border(left=thin_gray, right=thin_gray, top=med_navy, bottom=med_navy)
+
+    fill_navy = PatternFill(start_color="0F2942", end_color="0F2942", fill_type="solid")
+    fill_banner_sub = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
+    fill_zebra = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    fill_sub = PatternFill(start_color="EBF8FF", end_color="EBF8FF", fill_type="solid")
+
+    ws.row_dimensions[1].height = 40
+    ws.merge_cells("B1:E1")
+    ws["B1"] = "RESUMEN MAYORISTAS, MUNICIPIOS Y POLLOS"
+    ws["B1"].font = Font(name="Calibri", size=13, bold=True, color="0F2942")
+    ws["B1"].alignment = Alignment(horizontal="center", vertical="center")
+
+    if RUTA_LOGO_SERGEM and RUTA_LOGO_SERGEM.exists():
+        try:
+            img_top = XLImage(str(RUTA_LOGO_SERGEM))
+            img_top.height = 40
+            img_top.width = 112
+            ws.add_image(img_top, "A1")
+        except Exception:
+            ws["A1"] = "SERGEM S.A.S."
+            ws["A1"].font = Font(name="Calibri", size=11, bold=True, color="D32F2F")
+    else:
+        ws["A1"] = "SERGEM S.A.S."
+        ws["A1"].font = Font(name="Calibri", size=11, bold=True, color="D32F2F")
+
+    ws.row_dimensions[2].height = 22
+    ws.merge_cells("A2:E2")
+    ws["A2"] = (
+        f"PROVEEDOR: SERGEM MENSAJERÍA S.A.S. (NIT 900.561.833-1)  |  "
+        f"CORTE: {periodo_txt}  |  Mayorista Buga, Palmira, Tuluá, Zarzal, Roldanillo y Pollos"
+    )
+    ws["A2"].font = Font(name="Calibri", size=9.5, italic=True, color="334155")
+    ws["A2"].fill = fill_banner_sub
+    ws["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+
+    ws.row_dimensions[4].height = 24
+    ws.merge_cells("A4:E4")
+    ws["A4"] = "CONSOLIDADO DE SEDES ESPECÍFICAS (EXCLUYE OTROS)"
+    ws["A4"].font = Font(name="Calibri", size=11, bold=True, color="0F2942")
+    ws["A4"].alignment = Alignment(horizontal="left", vertical="center")
+
+    headers = ["GRUPO / PESTAÑA", "CONCEPTOS", "COLABORADORES", "SUB-TOTAL ($)", "% PARTICIPACIÓN"]
+    ws.row_dimensions[5].height = 25
+    for c_idx, h_txt in enumerate(headers, start=1):
+        c = ws.cell(row=5, column=c_idx, value=h_txt)
+        c.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+        c.fill = fill_navy
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = border_cell
+
+    grupos_demas = [g for g in resumen_grupos if g["hoja"] != "PRE-FACTURA OTROS"]
+    start_r = 6
+    tot_r = start_r + len(grupos_demas)
+
+    for idx_g, g in enumerate(grupos_demas):
+        r = start_r + idx_g
+        ws.row_dimensions[r].height = 22
+        nombre_hoja = g["hoja"]
+        sub_row_hoja = g["sub_row"]
+
+        ws.cell(row=r, column=1, value=nombre_hoja.replace("PRE-FACTURA ", "")).alignment = Alignment(horizontal="left", vertical="center")
+        c_lin = ws.cell(row=r, column=2, value=g["lineas"])
+        c_lin.alignment = Alignment(horizontal="center", vertical="center")
+        c_lin.number_format = "#,##0"
+
+        c_col = ws.cell(row=r, column=3, value=g["colaboradores"])
+        c_col.alignment = Alignment(horizontal="center", vertical="center")
+        c_col.number_format = "#,##0"
+
+        c_val = ws.cell(row=r, column=4, value=f"='{nombre_hoja}'!I{sub_row_hoja}")
+        c_val.alignment = Alignment(horizontal="right", vertical="center")
+        c_val.number_format = '"$"#,##0'
+
+        c_pct = ws.cell(row=r, column=5, value=f"=IF($D${tot_r}>0, D{r}/$D${tot_r}, 0)")
+        c_pct.alignment = Alignment(horizontal="center", vertical="center")
+        c_pct.number_format = "0.0%"
+
+        for c_i in range(1, 6):
+            cell_i = ws.cell(row=r, column=c_i)
+            cell_i.font = Font(name="Calibri", size=10, bold=(c_i == 4), color="0F2942" if c_i == 4 else "1A202C")
+            cell_i.border = border_cell
+            if idx_g % 2 == 1:
+                cell_i.fill = fill_zebra
+
+    ws.row_dimensions[tot_r].height = 26
+    ws.cell(row=tot_r, column=1, value="TOTAL DEMÁS SEDES").alignment = Alignment(horizontal="left", vertical="center")
+    c_t_lin = ws.cell(row=tot_r, column=2, value=f"=SUM(B{start_r}:B{tot_r - 1})" if grupos_demas else 0)
+    c_t_lin.alignment = Alignment(horizontal="center", vertical="center")
+    c_t_lin.number_format = "#,##0"
+
+    c_t_col = ws.cell(row=tot_r, column=3, value=int(df_pref_demas["Cédula"].nunique()) if not df_pref_demas.empty else 0)
+    c_t_col.alignment = Alignment(horizontal="center", vertical="center")
+    c_t_col.number_format = "#,##0"
+
+    c_t_val = ws.cell(row=tot_r, column=4, value=f"=SUM(D{start_r}:D{tot_r - 1})" if grupos_demas else 0)
+    c_t_val.alignment = Alignment(horizontal="right", vertical="center")
+    c_t_val.number_format = '"$"#,##0'
+
+    c_t_pct = ws.cell(row=tot_r, column=5, value=f"=SUM(E{start_r}:E{tot_r - 1})" if grupos_demas else 0)
+    c_t_pct.alignment = Alignment(horizontal="center", vertical="center")
+    c_t_pct.number_format = "0.0%"
+
+    for c_i in range(1, 6):
+        c = ws.cell(row=tot_r, column=c_i)
+        c.font = Font(name="Calibri", size=11, bold=True, color="0F2942")
+        c.fill = fill_sub
+        c.border = border_total
+
+    if len(grupos_demas) > 0:
+        chart = BarChart()
+        chart.type = "col"
+        chart.style = 10
+        chart.title = "Prefacturación — Mayoristas, Municipios y Pollos ($ COP)"
+        chart.y_axis.title = "Valor ($)"
+        chart.x_axis.title = "Grupo"
+        data_ref = Reference(ws, min_col=4, min_row=5, max_row=tot_r - 1)
+        cats_ref = Reference(ws, min_col=1, min_row=6, max_row=tot_r - 1)
+        chart.add_data(data_ref, titles_from_data=True)
+        chart.set_categories(cats_ref)
+        chart.legend = None
+        chart.width = 17
+        chart.height = 11.5
+        if chart.series:
+            chart.series[0].graphicalProperties.solidFill = "1E4E79"
+        ws.add_chart(chart, "G4")
+
+    for idx, w in enumerate([30, 14, 16, 20, 18], start=1):
+        ws.column_dimensions[get_column_letter(idx)].width = w
+    ws.freeze_panes = "A4"
+
+
+def _escribir_hoja_tarifas_liquidacion(
+    wb,
+    df_tarifas: pd.DataFrame,
+    periodo_txt: str,
+):
+    ws = wb.create_sheet(title="TARIFAS_LIQUIDACION", index=3)
+    ws.views.sheetView[0].showGridLines = True
+
+    thin_gray = Side(style="thin", color="CBD5E0")
+    border_cell = Border(left=thin_gray, right=thin_gray, top=thin_gray, bottom=thin_gray)
+
+    fill_navy = PatternFill(start_color="0F2942", end_color="0F2942", fill_type="solid")
+    fill_banner_sub = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
+    fill_zebra = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+
+    ws.row_dimensions[1].height = 38
+    ws.merge_cells("B1:H1")
+    ws["B1"] = "MATRIZ DE TARIFAS APLICADAS EN LA LIQUIDACIÓN"
+    ws["B1"].font = Font(name="Calibri", size=13, bold=True, color="0F2942")
+    ws["B1"].alignment = Alignment(horizontal="center", vertical="center")
+
+    if RUTA_LOGO_SERGEM and RUTA_LOGO_SERGEM.exists():
+        try:
+            img_top = XLImage(str(RUTA_LOGO_SERGEM))
+            img_top.height = 40
+            img_top.width = 112
+            ws.add_image(img_top, "A1")
+        except Exception:
+            ws["A1"] = "SERGEM S.A.S."
+            ws["A1"].font = Font(name="Calibri", size=11, bold=True, color="D32F2F")
+    else:
+        ws["A1"] = "SERGEM S.A.S."
+        ws["A1"].font = Font(name="Calibri", size=11, bold=True, color="D32F2F")
+
+    ws.row_dimensions[2].height = 22
+    ws.merge_cells("A2:H2")
+    ws["A2"] = (
+        f"PROVEEDOR: SERGEM MENSAJERÍA S.A.S. (NIT 900.561.833-1)  |  "
+        f"CORTE: {periodo_txt}  |  Tarifas vigentes utilizadas para el cálculo"
+    )
+    ws["A2"].font = Font(name="Calibri", size=9.5, italic=True, color="334155")
+    ws["A2"].fill = fill_banner_sub
+    ws["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+
+    headers = COLS_TARIFAS
+    ws.row_dimensions[3].height = 26
+    for c_idx, h_txt in enumerate(headers, start=1):
+        c = ws.cell(row=3, column=c_idx, value=h_txt)
+        c.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+        c.fill = fill_navy
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = border_cell
+
+    df_t_norm = normalizar_df_tarifas(df_tarifas.copy())
+    row_curr = 4
+    for _, r_t in df_t_norm.iterrows():
+        ws.row_dimensions[row_curr].height = 21
+        es_par = ((row_curr - 4) % 2 == 1)
+
+        ws.cell(row=row_curr, column=1, value=str(r_t["Sede"])).alignment = Alignment(horizontal="left", vertical="center")
+        ws.cell(row=row_curr, column=2, value=str(r_t["Vehículo"])).alignment = Alignment(horizontal="center", vertical="center")
+
+        for c_i, col_name in enumerate(COLS_TARIFAS[2:7], start=3):
+            c_num = ws.cell(row=row_curr, column=c_i, value=float(r_t[col_name]))
+            c_num.alignment = Alignment(horizontal="right", vertical="center")
+            c_num.number_format = '"$"#,##0.00'
+
+        ws.cell(row=row_curr, column=8, value=str(r_t["Observación_Prefactura"])).alignment = Alignment(
+            horizontal="left", vertical="center", wrap_text=True
+        )
+
+        for c_i in range(1, 9):
+            cell_i = ws.cell(row=row_curr, column=c_i)
+            cell_i.font = Font(name="Calibri", size=10, color="1A202C")
+            cell_i.border = border_cell
+            if es_par:
+                cell_i.fill = fill_zebra
+
+        row_curr += 1
+
+    anchos = [24, 16, 17, 19, 22, 26, 19, 52]
+    for idx, w in enumerate(anchos, start=1):
+        ws.column_dimensions[get_column_letter(idx)].width = w
+    if row_curr > 4:
+        ws.auto_filter.ref = f"A3:H{row_curr - 1}"
+    ws.freeze_panes = "A4"
+
+
 def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFrame, ocultar_nocturnas: bool = False) -> bytes:
     output = io.BytesIO()
     df_diario_exp = df_diario.copy()
@@ -2211,6 +2605,7 @@ def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFram
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         wb = writer.book
         resumen_grupos = []
+        sub_row_otros = 4
 
         for nombre_hoja in orden_pestanas:
             if not df_work.empty:
@@ -2219,6 +2614,8 @@ def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFram
                 df_sub = pd.DataFrame(columns=df_prefactura.columns)
             filas_v1 = _desglosar_filas_formato_v1(df_sub, df_diario, df_tarifas)
             sub_row = _escribir_hoja_v1(wb, nombre_hoja, filas_v1, periodo_txt)
+            if nombre_hoja == "PRE-FACTURA OTROS":
+                sub_row_otros = sub_row
             resumen_grupos.append({
                 "hoja": nombre_hoja,
                 "lineas": len(filas_v1),
@@ -2227,10 +2624,25 @@ def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFram
             })
 
         _escribir_hoja_resumen_ejecutivo(wb, resumen_grupos, df_prefactura, periodo_txt)
+
+        df_pref_otros = (
+            df_work[df_work["_Grupo_Hoja"] == "PRE-FACTURA OTROS"].drop(columns=["_Grupo_Hoja"])
+            if not df_work.empty
+            else pd.DataFrame(columns=df_prefactura.columns)
+        )
+        df_pref_demas = (
+            df_work[df_work["_Grupo_Hoja"] != "PRE-FACTURA OTROS"].drop(columns=["_Grupo_Hoja"])
+            if not df_work.empty
+            else pd.DataFrame(columns=df_prefactura.columns)
+        )
+
+        _escribir_hoja_desglose_otros(wb, df_pref_otros, sub_row_otros, periodo_txt)
+        _escribir_hoja_resumen_demas_sedes(wb, resumen_grupos, df_pref_demas, periodo_txt)
+        _escribir_hoja_tarifas_liquidacion(wb, df_tarifas, periodo_txt)
+
         df_diario_exp.to_excel(writer, index=False, sheet_name="Respaldo_Auditoria_Diaria", startrow=2)
 
     return output.getvalue()
-
 
 def generar_excel_nomina_interna(
     df_totalizado: pd.DataFrame,
@@ -3195,7 +3607,7 @@ def render_tab_prefactura(modo_auditor=False):
         )
 
     st.caption(
-        "El Excel incluye **RESUMEN_EJECUTIVO** (totales con fórmulas vivas, estado de auditoría y gráfico) "
+        "El Excel incluye **RESUMEN_EJECUTIVO**, **DESGLOSE_OTROS**, **RESUMEN_DEMAS_SEDES**, **TARIFAS_LIQUIDACION** "
         "+ las 7 pestañas corporativas por grupo + **Respaldo_Auditoria_Diaria**."
     )
 
