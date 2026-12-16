@@ -15,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.32_preservar_filas_directas_prefactura"
+SCHEMA_VERSION = "v3.34_kpis_dinamicos_y_cortes_multiseleccion"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -664,6 +664,25 @@ def _formatear_quincena_larga(quincena_str: str) -> tuple[str, str, str]:
         mes_largo = MESES_ABR_A_NOMBRE.get(abr, abr)
         return f"{rango} {mes_largo}", mes_largo, anio
     return str(quincena_str), "", str(hoy_colombia().year)
+
+
+def _clave_orden_quincena(quincena_str: str) -> tuple[int, int, int]:
+    """Ordena etiquetas de quincena cronológicamente (ej. 16-31 Dic 2026 < 01-15 Ene 2027)."""
+    mapa_mes = {
+        "Ene": 1, "Feb": 2, "Mar": 3, "Abr": 4, "May": 5, "Jun": 6,
+        "Jul": 7, "Ago": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dic": 12,
+    }
+    partes = str(quincena_str).strip().split()
+    if len(partes) == 3:
+        rango, abr, anio_s = partes
+        try:
+            anio = int(anio_s)
+        except ValueError:
+            anio = 0
+        mes = mapa_mes.get(abr, 0)
+        dia_ini = 1 if rango.startswith("01") else 16
+        return (anio, mes, dia_ini)
+    return (0, 0, 0)
 
 
 def normalizar_df_personal(df: pd.DataFrame) -> pd.DataFrame:
@@ -2597,7 +2616,7 @@ def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFram
     df_work = df_prefactura.copy()
     if not df_work.empty:
         df_work["_Grupo_Hoja"] = df_work["Sede"].apply(_clasificar_grupo_prefactura)
-        quincenas_unicas = sorted(df_work["Quincena"].astype(str).unique().tolist())
+        quincenas_unicas = sorted(df_work["Quincena"].astype(str).unique().tolist(), key=_clave_orden_quincena)
         periodo_txt = " / ".join(quincenas_unicas).upper()
     else:
         periodo_txt = hoy_colombia().strftime("%B %Y").upper()
@@ -3422,23 +3441,43 @@ def dialogo_autorizar_masivo(df_pend_auth: pd.DataFrame, usuario: str):
         st.rerun()
 
 
-def render_kpis_gerenciales():
-    df_tot = st.session_state.prefactura_q1
+def render_kpis_gerenciales(
+    df_vista: pd.DataFrame | None = None,
+    container=None,
+    es_vista_filtrada: bool = False,
+):
+    df_tot = st.session_state.prefactura_q1 if df_vista is None else df_vista
     total_pres = df_tot["Valor Liquidado ($)"].sum() if not df_tot.empty else 0
     total_aut = df_tot[df_tot["Estado Auditoría"] == "Autorizado"]["Valor Liquidado ($)"].sum() if not df_tot.empty else 0
     total_rev = df_tot[df_tot["Estado Auditoría"] != "Autorizado"]["Valor Liquidado ($)"].sum() if not df_tot.empty else 0
+    items_rev = len(df_tot[df_tot["Estado Auditoría"] != "Autorizado"]) if not df_tot.empty else 0
     df_p = st.session_state.personal
     activos = len(df_p[df_p["Estado"] == "Activo"]) if not df_p.empty else 0
-
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("💰 Total Prefactura", f"${total_pres:,.0f}")
+    colabs_vista = int(df_tot["Cédula"].nunique()) if not df_tot.empty else 0
     pct = (total_aut / total_pres * 100) if total_pres > 0 else 0
-    k2.metric("✅ Autorizado Facturar", f"${total_aut:,.0f}", f"{pct:.1f}% aprobado")
-    k3.metric("🔍 En Revisión / Glosas", f"${total_rev:,.0f}", f"{len(df_tot[df_tot['Estado Auditoría'] != 'Autorizado']) if not df_tot.empty else 0} ítems")
-    k4.metric("👥 Personal Activo", f"{activos} colaboradores", "Base en línea")
+
+    def _dibujar():
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric(
+            "💰 Total Prefactura",
+            f"${total_pres:,.0f}",
+            "Según filtros activos" if es_vista_filtrada else "Total acumulado",
+        )
+        k2.metric("✅ Autorizado Facturar", f"${total_aut:,.0f}", f"{pct:.1f}% aprobado")
+        k3.metric("🔍 En Revisión / Glosas", f"${total_rev:,.0f}", f"{items_rev} ítems")
+        if es_vista_filtrada:
+            k4.metric("👥 Personal en Corte", f"{colabs_vista} colaboradores", f"De {activos} activos")
+        else:
+            k4.metric("👥 Personal Activo", f"{activos} colaboradores", "Base en línea")
+
+    if container is not None:
+        with container.container():
+            _dibujar()
+    else:
+        _dibujar()
 
 
-def render_tab_prefactura(modo_auditor=False):
+def render_tab_prefactura(modo_auditor=False, kpi_placeholder=None):
     mostrar_aviso_pendiente()
 
     if not modo_auditor:
@@ -3463,34 +3502,55 @@ def render_tab_prefactura(modo_auditor=False):
     if not df_pref.empty:
         df_pref["_Mes"] = df_pref["Quincena"].apply(_etiqueta_mes_desde_quincena)
 
-    col_f1, col_f2, col_f3, col_f4, col_f5 = st.columns([1.15, 1.05, 1.0, 1.0, 1.55])
+    col_f1, col_f2, col_f3, col_f4, col_f5 = st.columns([1.2, 1.35, 1.05, 1.0, 1.3])
     with col_f1:
         meses_pf = sorted(df_pref["_Mes"].unique().tolist(), reverse=True) if not df_pref.empty else []
-        filtro_mes = st.selectbox(
-            "📅 Mes:",
-            ["Todos los meses"] + meses_pf,
-            key=f"f_mes_pf_{modo_auditor}",
+        m_key = f"f_meses_pf_{modo_auditor}"
+        if m_key in st.session_state:
+            st.session_state[m_key] = [m for m in st.session_state[m_key] if m in meses_pf]
+        filtro_meses = st.multiselect(
+            "📅 Mes(es):",
+            options=meses_pf,
+            placeholder="Todos los meses",
+            key=m_key,
         )
     with col_f2:
-        df_temp_q = df_pref[df_pref["_Mes"] == filtro_mes] if (not df_pref.empty and filtro_mes != "Todos los meses") else df_pref
-        quincenas_disp = sorted(df_temp_q["Quincena"].unique().tolist(), reverse=True) if not df_temp_q.empty else []
-        filtro_quincena = st.selectbox(
-            "📆 Quincena:",
-            ["Todas"] + quincenas_disp,
-            key=f"f_q_pf_{modo_auditor}",
+        df_temp_q = df_pref[df_pref["_Mes"].isin(filtro_meses)] if (not df_pref.empty and filtro_meses) else df_pref
+        quincenas_disp = (
+            sorted(df_temp_q["Quincena"].unique().tolist(), key=_clave_orden_quincena, reverse=True)
+            if not df_temp_q.empty
+            else []
+        )
+        q_key = f"f_quincenas_pf_{modo_auditor}"
+        if q_key in st.session_state:
+            st.session_state[q_key] = [q for q in st.session_state[q_key] if q in quincenas_disp]
+        filtro_quincenas = st.multiselect(
+            "📆 Quincena(s) / Corte:",
+            options=quincenas_disp,
+            placeholder="Todas (ej: 16-31 Dic + 01-15 Ene)",
+            key=q_key,
         )
     with col_f3:
         sedes_disp = sorted(df_pref["Sede"].unique().tolist()) if not df_pref.empty else []
-        filtro_sede = st.selectbox(
-            "📍 Sede:",
-            ["Todas"] + sedes_disp,
-            key=f"f_sede_{modo_auditor}",
+        s_key = f"f_sedes_pf_{modo_auditor}"
+        if s_key in st.session_state:
+            st.session_state[s_key] = [s for s in st.session_state[s_key] if s in sedes_disp]
+        filtro_sedes = st.multiselect(
+            "📍 Sede(s):",
+            options=sedes_disp,
+            placeholder="Todas las sedes",
+            key=s_key,
         )
     with col_f4:
-        filtro_estado = st.selectbox(
-            "🔍 Estado:",
-            ["Todos", "Autorizado", "Ajustado", "Con Observación", "Pendiente"],
-            key=f"f_est_{modo_auditor}",
+        estados_opts = ["Autorizado", "Ajustado", "Con Observación", "Pendiente"]
+        e_key = f"f_estados_pf_{modo_auditor}"
+        if e_key in st.session_state:
+            st.session_state[e_key] = [e for e in st.session_state[e_key] if e in estados_opts]
+        filtro_estados = st.multiselect(
+            "🔍 Estado(s):",
+            options=estados_opts,
+            placeholder="Todos los estados",
+            key=e_key,
         )
     with col_f5:
         if not modo_auditor:
@@ -3515,18 +3575,22 @@ def render_tab_prefactura(modo_auditor=False):
                     st.warning("No hay registros diarios con estado 'Aprobado' para consolidar.")
 
     if df_pref.empty:
+        render_kpis_gerenciales(df_pref, container=kpi_placeholder, es_vista_filtrada=False)
         st.info("No hay líneas consolidadas en Prefactura todavía. Aprueba marcaciones diarias en la pestaña 2.")
         return
 
     df_view = df_pref.copy()
-    if filtro_mes != "Todos los meses":
-        df_view = df_view[df_view["_Mes"] == filtro_mes]
-    if filtro_quincena != "Todas":
-        df_view = df_view[df_view["Quincena"] == filtro_quincena]
-    if filtro_sede != "Todas":
-        df_view = df_view[df_view["Sede"] == filtro_sede]
-    if filtro_estado != "Todos":
-        df_view = df_view[df_view["Estado Auditoría"] == filtro_estado]
+    if filtro_meses:
+        df_view = df_view[df_view["_Mes"].isin(filtro_meses)]
+    if filtro_quincenas:
+        df_view = df_view[df_view["Quincena"].isin(filtro_quincenas)]
+    if filtro_sedes:
+        df_view = df_view[df_view["Sede"].isin(filtro_sedes)]
+    if filtro_estados:
+        df_view = df_view[df_view["Estado Auditoría"].isin(filtro_estados)]
+
+    hay_filtros_activos = bool(filtro_meses or filtro_quincenas or filtro_sedes or filtro_estados)
+    render_kpis_gerenciales(df_view, container=kpi_placeholder, es_vista_filtrada=hay_filtros_activos)
 
     df_view_clean = df_view.drop(columns=["_Mes"])
 
@@ -3594,8 +3658,20 @@ def render_tab_prefactura(modo_auditor=False):
                 dialogo_autorizar_masivo(df_pend_auth, st.session_state.auth["nombre"])
 
     with c_dl:
+        df_diario_vista = normalizar_df_registros(st.session_state.registros_diarios.copy())
+        if hay_filtros_activos:
+            if df_view_clean.empty:
+                df_diario_vista = pd.DataFrame(columns=COLS_REGISTROS)
+            elif not df_diario_vista.empty:
+                quincenas_sel_excel = set(df_view_clean["Quincena"].astype(str).str.strip().tolist())
+                sedes_sel_excel = set(df_view_clean["Sede"].astype(str).str.strip().tolist())
+                df_diario_vista = df_diario_vista[
+                    df_diario_vista["Fecha"].apply(obtener_quincena_label).isin(quincenas_sel_excel)
+                    & df_diario_vista["Sede"].astype(str).str.strip().isin(sedes_sel_excel)
+                ]
+
         excel_bytes = generar_excel_prefactura(
-            df_view_clean, st.session_state.registros_diarios, ocultar_nocturnas=modo_auditor
+            df_view_clean, df_diario_vista, ocultar_nocturnas=modo_auditor
         )
         st.download_button(
             label="📥 Descargar Excel Ejecutivo (.xlsx)",
@@ -4293,7 +4369,7 @@ else:
             f'🔐 <b>Panel Administración SERGEM ({st.session_state.auth["nombre"]})</b> — Control total de prefacturación ejecutiva por grupos, nómina interna (total + detalle), validación en sitio y tarifas.',
             key_prefix="admin_sergem",
         )
-        render_kpis_gerenciales()
+        kpi_slot_admin = st.empty()
         st.write("")
         t1, t2, t3, t4, t5, t6 = st.tabs(
             [
@@ -4306,7 +4382,7 @@ else:
             ]
         )
         with t1:
-            render_tab_prefactura(modo_auditor=False)
+            render_tab_prefactura(modo_auditor=False, kpi_placeholder=kpi_slot_admin)
         with t2:
             render_vista_encargado_punto(mostrar_cintillo_superior=False)
         with t3:
@@ -4323,7 +4399,7 @@ else:
             f'👨‍💼 <b>Auditoría Cañaveral ({st.session_state.auth["nombre"]})</b> — Revisión quincenal, glosas en columnas paralelas y descarga ejecutiva por grupos.',
             key_prefix="aud_canaveral",
         )
-        render_kpis_gerenciales()
+        kpi_slot_aud = st.empty()
         st.write("")
         ta1, ta2 = st.tabs(
             [
@@ -4332,7 +4408,7 @@ else:
             ]
         )
         with ta1:
-            render_tab_prefactura(modo_auditor=True)
+            render_tab_prefactura(modo_auditor=True, kpi_placeholder=kpi_slot_aud)
         with ta2:
             st.subheader("📋 Bitácora Horaria Auditada")
             df_bit = normalizar_df_registros(st.session_state.registros_diarios.copy())
