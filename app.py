@@ -15,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.30_orden_cajas_horario_y_multi_sede"
+SCHEMA_VERSION = "v3.31_fix_excel_normalizacion_diaria"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -1564,7 +1564,8 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
     if df_pref_grupo.empty:
         return filas_v1
 
-    df_d = df_diario[df_diario["Validación"] == "Aprobado"].copy() if not df_diario.empty else pd.DataFrame()
+    df_d_norm = normalizar_df_registros(df_diario) if (df_diario is not None and not df_diario.empty) else pd.DataFrame(columns=COLS_REGISTROS)
+    df_d = df_d_norm[df_d_norm["Validación"] == "Aprobado"].copy() if not df_d_norm.empty else pd.DataFrame(columns=COLS_REGISTROS)
     if not df_d.empty:
         df_d["_Q"] = df_d["Fecha"].apply(obtener_quincena_label)
 
@@ -1629,15 +1630,19 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
 
         # 1) Días base: separar automáticamente días completos vs. medias jornadas (AM/PM) con sus fechas exactas
         if cant_dias > 0:
-            if not es_basico and not sub_d.empty:
+            if not es_basico and not sub_d.empty and "Fecha" in sub_d.columns:
                 sub_d_dias = (
                     sub_d[sub_d["Tipo Día"] != "Domingo / Festivo"]
                     if (not es_van_dom_a_dom and h_df_tot > 0 and cant_dias <= 2.0)
                     else sub_d
                 )
-                mask_mj = sub_d_dias["Observación / Soporte"].apply(_es_media_jornada)
-                sub_mj = sub_d_dias[mask_mj].sort_values(by="Fecha")
-                sub_full = sub_d_dias[~mask_mj]
+                if not sub_d_dias.empty:
+                    mask_mj = sub_d_dias["Observación / Soporte"].apply(_es_media_jornada)
+                    sub_mj = sub_d_dias[mask_mj].sort_values(by="Fecha")
+                    sub_full = sub_d_dias[~mask_mj]
+                else:
+                    sub_mj = pd.DataFrame()
+                    sub_full = pd.DataFrame()
             else:
                 sub_mj = pd.DataFrame()
                 sub_full = pd.DataFrame()
@@ -1731,7 +1736,7 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
 
         # 3) Recargo Dominical / Festivo (con fecha exacta de cada domingo o festivo)
         if not es_van_dom_a_dom and h_df_tot > 0 and t_df_hora > 0:
-            if not sub_d.empty:
+            if not sub_d.empty and "Fecha" in sub_d.columns:
                 sub_df = sub_d[sub_d["Tipo Día"] == "Domingo / Festivo"].sort_values(by="Fecha")
                 for _, rdf in sub_df.iterrows():
                     f_dt = datetime.strptime(str(rdf["Fecha"]), "%Y-%m-%d")
