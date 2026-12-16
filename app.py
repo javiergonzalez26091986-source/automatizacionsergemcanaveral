@@ -2344,13 +2344,13 @@ def _escribir_hoja_desglose_otros(
     ws.freeze_panes = "A4"
 
 
-def _escribir_hoja_resumen_demas_sedes(
+def _escribir_hoja_resumen_mayoristas(
     wb,
     resumen_grupos: list[dict],
     df_pref_demas: pd.DataFrame,
     periodo_txt: str,
 ):
-    ws = wb.create_sheet(title="RESUMEN_DEMAS_SEDES", index=2)
+    ws = wb.create_sheet(title="RESUMEN_MAYORISTAS", index=2)
     ws.views.sheetView[0].showGridLines = True
 
     thin_gray = Side(style="thin", color="CBD5E0")
@@ -2637,7 +2637,7 @@ def generar_excel_prefactura(df_prefactura: pd.DataFrame, df_diario: pd.DataFram
         )
 
         _escribir_hoja_desglose_otros(wb, df_pref_otros, sub_row_otros, periodo_txt)
-        _escribir_hoja_resumen_demas_sedes(wb, resumen_grupos, df_pref_demas, periodo_txt)
+        _escribir_hoja_resumen_mayoristas(wb, resumen_grupos, df_pref_demas, periodo_txt)
         _escribir_hoja_tarifas_liquidacion(wb, df_tarifas, periodo_txt)
 
         df_diario_exp.to_excel(writer, index=False, sheet_name="Respaldo_Auditoria_Diaria", startrow=2)
@@ -3607,7 +3607,7 @@ def render_tab_prefactura(modo_auditor=False):
         )
 
     st.caption(
-        "El Excel incluye **RESUMEN_EJECUTIVO**, **DESGLOSE_OTROS**, **RESUMEN_DEMAS_SEDES**, **TARIFAS_LIQUIDACION** "
+        "El Excel incluye **RESUMEN_EJECUTIVO**, **DESGLOSE_OTROS**, **RESUMEN_MAYORISTAS**, **TARIFAS_LIQUIDACION** "
         "+ las 7 pestañas corporativas por grupo + **Respaldo_Auditoria_Diaria**."
     )
 
