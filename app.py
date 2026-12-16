@@ -15,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.29_sedes_canaveral_y_otro_cliente"
+SCHEMA_VERSION = "v3.30_orden_cajas_horario_y_multi_sede"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
 
 try:
@@ -2608,17 +2608,19 @@ def render_vista_trabajador():
         else:
             def_ing, def_sal = time(7, 0), time(16, 30)
 
-        c1, c2 = st.columns(2)
-        h_ing = c1.time_input("1. Hora de Ingreso:", value=def_ing, key=f"t_ing_{modalidad_turno}")
-        h_sal = c2.time_input("4. Salida de Turno:", value=def_sal, key=f"t_sal_{modalidad_turno}")
-
         if turno_derecho:
+            c1, c2 = st.columns(2)
+            h_ing = c1.time_input("1. Hora de Ingreso:", value=def_ing, key=f"t_ing_{modalidad_turno}")
+            h_sal = c2.time_input("2. Salida de Turno:", value=def_sal, key=f"t_sal_{modalidad_turno}")
             h_sal_alm = time(0, 0)
             h_reg_alm = time(0, 0)
         else:
+            c1, c2 = st.columns(2)
+            h_ing = c1.time_input("1. Hora de Ingreso:", value=def_ing, key=f"t_ing_{modalidad_turno}")
+            h_sal_alm = c2.time_input("2. Salida a Almuerzo:", value=time(12, 0), key=f"t_sa_{modalidad_turno}")
             c3, c4 = st.columns(2)
-            h_sal_alm = c3.time_input("2. Salida a Almuerzo:", value=time(12, 0))
-            h_reg_alm = c4.time_input("3. Regreso de Almuerzo:", value=time(13, 0))
+            h_reg_alm = c3.time_input("3. Regreso de Almuerzo:", value=time(13, 0), key=f"t_ra_{modalidad_turno}")
+            h_sal = c4.time_input("4. Salida de Turno:", value=def_sal, key=f"t_sal_{modalidad_turno}")
 
         es_ph = es_esquema_por_hora(sede_turno, vehiculo_turno)
         calc = calcular_jornada_automatica(
