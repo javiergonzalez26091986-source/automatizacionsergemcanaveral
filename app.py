@@ -16,8 +16,16 @@ from openpyxl.utils import get_column_letter
 # 1. CONFIGURACIÓN GLOBAL, HORA COLOMBIA (UTC-5) Y RUTAS DE BRANDING
 # ==============================================================================
 
-SCHEMA_VERSION = "v3.35_ultimo_dia_real_quincena"
+SCHEMA_VERSION = "v3.36_cierre_quincenas_congeladas"
 APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "").strip()
+
+# Quincenas ya liquidadas y validadas con Cañaveral: quedan blindadas contra recálculos,
+# ediciones de auditoría y nuevas marcaciones diarias.
+QUINCENAS_CERRADAS_BASE = {
+    "16-30 Nov 2026",
+    "01-15 Dic 2026",
+}
+SELLO_CIERRE_QUINCENA = "[CIERRE CONGELADO]"
 
 try:
     TZ_COLOMBIA = ZoneInfo("America/Bogota")
@@ -1123,6 +1131,25 @@ def obtener_quincena_label(fecha_str: str) -> str:
     return f"{rango} {meses[dt.month - 1]} {dt.year}"
 
 
+def obtener_quincenas_cerradas(df_pref: pd.DataFrame | None = None) -> set[str]:
+    """Retorna el conjunto de quincenas congeladas (base en código + cerradas desde el panel)."""
+    cerradas = {q.strip() for q in QUINCENAS_CERRADAS_BASE if str(q).strip()}
+    df_ref = st.session_state.get("prefactura_q1", pd.DataFrame()) if df_pref is None else df_pref
+    if df_ref is not None and not df_ref.empty and "Quincena" in df_ref.columns and "Respuesta / Ajuste SERGEM" in df_ref.columns:
+        mask_sello = df_ref["Respuesta / Ajuste SERGEM"].fillna("").astype(str).str.contains(
+            SELLO_CIERRE_QUINCENA, case=False, regex=False
+        )
+        for q_val in df_ref.loc[mask_sello, "Quincena"].dropna().astype(str):
+            q_clean = q_val.strip()
+            if q_clean:
+                cerradas.add(q_clean)
+    return cerradas
+
+
+def es_quincena_cerrada(quincena_str: str, df_pref: pd.DataFrame | None = None) -> bool:
+    return str(quincena_str).strip() in obtener_quincenas_cerradas(df_pref)
+
+
 def init_state():
     if st.session_state.get("schema_version") != SCHEMA_VERSION:
         for k in [
@@ -1409,6 +1436,12 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
     df_pers = st.session_state.personal
     df_prev_pref = st.session_state.prefactura_q1
 
+    # Excluir quincenas cerradas/congeladas: nunca se recalculan ni se sobrescriben en Prefactura
+    quincenas_cerradas = obtener_quincenas_cerradas(df_prev_pref)
+    aprobados = aprobados[~aprobados["Quincena"].isin(quincenas_cerradas)].copy()
+    if aprobados.empty:
+        return pd.DataFrame(columns=COLS_PREFACTURA)
+
     filas = []
     for (quincena, cedula, mensajero, sede, vehiculo), grupo in aprobados.groupby(
         ["Quincena", "Cédula", "Mensajero", "Sede", "Vehículo"]
@@ -1567,7 +1600,12 @@ def consolidar_desde_registros_aprobados() -> pd.DataFrame:
                 _limpiar_texto_id(r_prev.get("Cédula", "")),
                 str(r_prev.get("Vehículo", "")).strip(),
             )
-            if k_prev[0] and k_prev not in claves_calc and "Liquidado directo en Prefactura" in resp_p:
+            if (
+                k_prev[0]
+                and k_prev[0] not in quincenas_cerradas
+                and k_prev not in claves_calc
+                and "Liquidado directo en Prefactura" in resp_p
+            ):
                 df_calc = pd.concat([df_calc, pd.DataFrame([r_prev[COLS_PREFACTURA].to_dict()])], ignore_index=True)
 
     return df_calc
@@ -1651,8 +1689,13 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
         dias_str = str(row["Días Trabajados"])
         fecha_servicio_gral = f"{dias_str} de {mes_largo} de {anio}" if mes_largo else dias_str
 
+        es_ajuste_directo = "LIQUIDADO DIRECTO EN PREFACTURA" in resp_sg.upper()
+
         if t_dia == 0 and t_hora_base > 0:
-            horas_tot = round(sub_d["Horas Netas"].sum(), 2) if not sub_d.empty else round(float(row["Valor Liquidado ($)"]) / t_hora_base, 2)
+            if es_ajuste_directo or sub_d.empty:
+                horas_tot = round(float(row["Valor Liquidado ($)"]) / t_hora_base, 2)
+            else:
+                horas_tot = round(sub_d["Horas Netas"].sum(), 2)
             filas_v1.append({
                 "FECHA DEL SERVICIO": fecha_servicio_gral,
                 "QUINCENA": q_larga,
@@ -1692,7 +1735,15 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
                 sub_mj = pd.DataFrame()
                 sub_full = pd.DataFrame()
 
+            usar_desglose_mj = False
             if not sub_mj.empty:
+                fechas_full_set_chk = set(sub_full["Fecha"].unique().tolist()) if not sub_full.empty else set()
+                n_mj_solo = sum(1 for f_mj in sub_mj["Fecha"].astype(str) if f_mj not in fechas_full_set_chk)
+                dias_desglosados_chk = round(len(fechas_full_set_chk) + 0.5 * n_mj_solo, 2)
+                if not es_ajuste_directo and abs(dias_desglosados_chk - cant_dias) <= 0.01:
+                    usar_desglose_mj = True
+
+            if usar_desglose_mj:
                 # Días completos (excluyendo fechas que solo tuvieron media jornada)
                 fechas_full = sorted(sub_full["Día"].unique().tolist()) if not sub_full.empty else []
                 if fechas_full:
@@ -1779,10 +1830,19 @@ def _desglosar_filas_formato_v1(df_pref_grupo: pd.DataFrame, df_diario: pd.DataF
                 "ESTADO AUDITORÍA": est_aud,
             })
 
-        # 3) Recargo Dominical / Festivo (con fecha exacta de cada domingo o festivo)
+        # 3) Recargo Dominical / Festivo (con fecha exacta si coincide con Registros_Diarios; si fue ajustado en Prefactura, respeta el valor consolidado exacto)
         if not es_van_dom_a_dom and h_df_tot > 0 and t_df_hora > 0:
-            if not sub_d.empty and "Fecha" in sub_d.columns:
-                sub_df = sub_d[sub_d["Tipo Día"] == "Domingo / Festivo"].sort_values(by="Fecha")
+            sub_df = (
+                sub_d[sub_d["Tipo Día"] == "Domingo / Festivo"].sort_values(by="Fecha")
+                if (not sub_d.empty and "Fecha" in sub_d.columns)
+                else pd.DataFrame()
+            )
+            coincide_df_diario = (
+                (not es_ajuste_directo)
+                and (not sub_df.empty)
+                and (abs(round(float(sub_df["Horas Netas"].sum()), 2) - h_df_tot) <= 0.01)
+            )
+            if coincide_df_diario:
                 for _, rdf in sub_df.iterrows():
                     f_dt = datetime.strptime(str(rdf["Fecha"]), "%Y-%m-%d")
                     dia_sem_min = str(rdf["Día Semana"]).lower()
@@ -2988,6 +3048,13 @@ def render_vista_trabajador():
         fecha_hoy_co = hoy_colombia()
         fecha_op = st.date_input("Fecha del turno:", value=fecha_hoy_co, max_value=fecha_hoy_co)
         fecha_str = fecha_op.strftime("%Y-%m-%d")
+        quincena_fecha_trab = obtener_quincena_label(fecha_str)
+        quincena_trab_cerrada = es_quincena_cerrada(quincena_fecha_trab)
+        if quincena_trab_cerrada:
+            st.error(
+                f"🔒 La quincena **{quincena_fecha_trab}** ya fue cerrada y liquidada. "
+                "No se pueden registrar turnos en fechas de cortes cerrados."
+            )
         turnos_hoy = obtener_turnos_activos_fecha(cedula_usr, fecha_str, consultar_nube_si_vacio=True)
         ya_registrado = not turnos_hoy.empty
         es_df_sel = (fecha_op.weekday() == 6) or (fecha_str in FESTIVOS_COLOMBIA)
@@ -3124,7 +3191,9 @@ def render_vista_trabajador():
             key="obs_trabajador_input",
         )
 
-        if ya_registrado and not registrar_otro_cliente:
+        if quincena_trab_cerrada:
+            st.button(f"🔒 Quincena {quincena_fecha_trab} Cerrada", use_container_width=True, disabled=True)
+        elif ya_registrado and not registrar_otro_cliente:
             st.caption("💡 Si hoy rotaste o cubriste otro cliente o sede distinta, marca la casilla **➕ Trabajé en otro cliente / otra sede hoy** arriba.")
             st.button("✅ Turno Ya Registrado para esta Fecha", use_container_width=True, disabled=True)
         else:
@@ -3335,7 +3404,9 @@ def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
 
     if st.button("💾 Confirmar Validaciones y Actualizar Prefactura", type="primary"):
         df_maestro_upd = normalizar_df_registros(st.session_state.registros_diarios.copy())
+        quincenas_cerradas_enc = obtener_quincenas_cerradas()
         updates_payload = []
+        bloqueados_cierre = 0
 
         for _, fila_ed in edit_reg.iterrows():
             mask = (
@@ -3351,6 +3422,10 @@ def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
                     or str(orig["Validación"]) != str(fila_ed["Validación"])
                     or str(orig["Observación / Soporte"]) != str(fila_ed["Observación / Soporte"])
                 ):
+                    q_fila = obtener_quincena_label(str(fila_ed["Fecha"]))
+                    if q_fila in quincenas_cerradas_enc:
+                        bloqueados_cierre += 1
+                        continue
                     df_maestro_upd.loc[mask, "Vehículo"] = fila_ed["Vehículo"]
                     df_maestro_upd.loc[mask, "Validación"] = fila_ed["Validación"]
                     df_maestro_upd.loc[mask, "Observación / Soporte"] = fila_ed["Observación / Soporte"]
@@ -3364,6 +3439,11 @@ def render_vista_encargado_punto(mostrar_cintillo_superior: bool = True):
                         "Observación / Soporte": fila_ed["Observación / Soporte"],
                     })
 
+        if bloqueados_cierre > 0 and not updates_payload:
+            st.warning(
+                f"🔒 Se bloquearon **{bloqueados_cierre} cambio(s)** porque pertenecen a quincenas ya cerradas/congeladas."
+            )
+            return
         if not updates_payload:
             st.info("No se detectaron cambios nuevos en la tabla.")
             return
@@ -3558,23 +3638,36 @@ def render_tab_prefactura(modo_auditor=False, kpi_placeholder=None):
         if not modo_auditor:
             st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
             if st.button("🔄 Recalcular desde Aprobados", use_container_width=True):
+                aviso = st.empty()
+                aviso.markdown(
+                    '<div class="login-loading-box">⏳ Sincronizando base de datos y recalculando solo quincenas abiertas...</div>',
+                    unsafe_allow_html=True,
+                )
+                sincronizar_todo_desde_nube(mostrar_toast=False)
+                quincenas_cerr_recalc = obtener_quincenas_cerradas()
                 df_nuevos = consolidar_desde_registros_aprobados()
                 if not df_nuevos.empty:
-                    aviso = st.empty()
-                    aviso.markdown(
-                        '<div class="login-loading-box">⏳ Recalculando tarifas y actualizando Prefactura sin borrar históricos...</div>',
-                        unsafe_allow_html=True,
+                    q_abiertas_txt = ", ".join(
+                        sorted(df_nuevos["Quincena"].astype(str).unique().tolist(), key=_clave_orden_quincena)
                     )
                     res = upsert_prefactura_nube(df_nuevos, mode="recalc", usuario=st.session_state.auth["nombre"])
                     aviso.empty()
                     if res.get("ok"):
                         sincronizar_todo_desde_nube(mostrar_toast=False)
-                        st.session_state["flash_msg"] = ("success", "✅ Prefactura recalculada y actualizada protegiendo históricos.")
+                        st.session_state["flash_msg"] = (
+                            "success",
+                            f"✅ Recalculado(s) corte(s) abierto(s): **{q_abiertas_txt}**. Las quincenas cerradas permanecieron congeladas.",
+                        )
                         st.rerun()
                     else:
                         st.error(f"Error al guardar Prefactura: {res.get('error')}")
                 else:
-                    st.warning("No hay registros diarios con estado 'Aprobado' para consolidar.")
+                    aviso.empty()
+                    lista_c = ", ".join(sorted(quincenas_cerr_recalc, key=_clave_orden_quincena))
+                    st.info(
+                        f"🔒 No hay quincenas abiertas con registros aprobados para recalcular. "
+                        f"Cortes congelados y protegidos: **{lista_c}**."
+                    )
 
     if df_pref.empty:
         render_kpis_gerenciales(df_pref, container=kpi_placeholder, es_vista_filtrada=False)
@@ -3629,24 +3722,33 @@ def render_tab_prefactura(modo_auditor=False, kpi_placeholder=None):
         key=f"ed_pref_{modo_auditor}_{ed_ver}",
     )
 
-    df_pend_auth = edited_df[edited_df["Estado Auditoría"] != "Autorizado"]
+    quincenas_cerradas_act = obtener_quincenas_cerradas(df_pref)
+    if quincenas_cerradas_act:
+        cerr_ordenadas = sorted(quincenas_cerradas_act, key=_clave_orden_quincena)
+        st.caption(f"🔒 **Quincenas congeladas (solo lectura):** {' · '.join(cerr_ordenadas)}")
+
+    edited_abiertas = edited_df[~edited_df["Quincena"].astype(str).str.strip().isin(quincenas_cerradas_act)].copy()
+    df_pend_auth = edited_abiertas[edited_abiertas["Estado Auditoría"] != "Autorizado"]
 
     c_save, c_auth_all, c_dl = st.columns([1.15, 1.35, 1.3])
     with c_save:
         if st.button("💾 Guardar Glosas / Auditoría", type="primary", use_container_width=True, key=f"sv_pf_{modo_auditor}"):
-            aviso = st.empty()
-            aviso.markdown(
-                '<div class="login-loading-box">⏳ Guardando observaciones de auditoría en sitio...</div>',
-                unsafe_allow_html=True,
-            )
-            res = upsert_prefactura_nube(edited_df, mode="audit_edit", usuario=st.session_state.auth["nombre"])
-            aviso.empty()
-            if res.get("ok"):
-                sincronizar_todo_desde_nube(mostrar_toast=False)
-                st.session_state["flash_msg"] = ("success", "✅ Observaciones, estados y tarjetas actualizados en sitio.")
-                st.rerun()
+            if edited_abiertas.empty:
+                st.warning("🔒 Todas las filas visibles pertenecen a quincenas congeladas y no pueden modificarse.")
             else:
-                st.error(f"Error al guardar: {res.get('error')}")
+                aviso = st.empty()
+                aviso.markdown(
+                    '<div class="login-loading-box">⏳ Guardando observaciones de auditoría en sitio (solo quincenas abiertas)...</div>',
+                    unsafe_allow_html=True,
+                )
+                res = upsert_prefactura_nube(edited_abiertas, mode="audit_edit", usuario=st.session_state.auth["nombre"])
+                aviso.empty()
+                if res.get("ok"):
+                    sincronizar_todo_desde_nube(mostrar_toast=False)
+                    st.session_state["flash_msg"] = ("success", "✅ Observaciones, estados y tarjetas actualizados en sitio.")
+                    st.rerun()
+                else:
+                    st.error(f"Error al guardar: {res.get('error')}")
 
     with c_auth_all:
         if df_pend_auth.empty:
@@ -3688,6 +3790,75 @@ def render_tab_prefactura(modo_auditor=False, kpi_placeholder=None):
         "El Excel incluye **RESUMEN_EJECUTIVO**, **DESGLOSE_OTROS**, **RESUMEN_MAYORISTAS**, **TARIFAS_LIQUIDACION** "
         "+ las 7 pestañas corporativas por grupo + **Respaldo_Auditoria_Diaria**."
     )
+
+    if not modo_auditor and not df_pref.empty:
+        todas_quinc_pref = sorted(df_pref["Quincena"].astype(str).str.strip().unique().tolist(), key=_clave_orden_quincena, reverse=True)
+        quinc_abiertas_panel = [q for q in todas_quinc_pref if q not in quincenas_cerradas_act]
+        quinc_cerradas_dinamicas = [q for q in todas_quinc_pref if (q in quincenas_cerradas_act) and (q not in QUINCENAS_CERRADAS_BASE)]
+
+        with st.expander("🔒 Gestión de Cierre y Congelamiento de Quincenas", expanded=False):
+            st.caption(
+                "Congela cualquier quincena ya validada con Cañaveral para blindarla contra recálculos accidentales, "
+                "nuevas marcaciones y ediciones. El cierre se guarda en Google Sheets para todos los usuarios."
+            )
+            st.markdown(
+                f"**Bloqueadas permanentemente en código:** `{'`, `'.join(sorted(QUINCENAS_CERRADAS_BASE, key=_clave_orden_quincena))}`"
+            )
+            cc1, cc2 = st.columns(2)
+            with cc1:
+                if quinc_abiertas_panel:
+                    q_a_cerrar = st.selectbox("Seleccionar quincena abierta para congelar:", quinc_abiertas_panel, key="sel_q_congelar")
+                    if st.button("🔒 Congelar Quincena Seleccionada", type="primary", use_container_width=True, key="btn_congelar_q"):
+                        df_q_c = df_pref[df_pref["Quincena"].astype(str).str.strip() == q_a_cerrar].drop(columns=["_Mes"]).copy()
+                        def _agregar_sello(txt):
+                            t = str(txt or "").strip()
+                            if SELLO_CIERRE_QUINCENA in t:
+                                return t
+                            return f"{SELLO_CIERRE_QUINCENA} {t}".strip()
+                        df_q_c["Respuesta / Ajuste SERGEM"] = df_q_c["Respuesta / Ajuste SERGEM"].apply(_agregar_sello)
+                        aviso_c = st.empty()
+                        aviso_c.markdown(
+                            '<div class="login-loading-box">⏳ Congelando quincena en Google Sheets...</div>',
+                            unsafe_allow_html=True,
+                        )
+                        res_c = upsert_prefactura_nube(df_q_c, mode="audit_edit", usuario=st.session_state.auth["nombre"])
+                        aviso_c.empty()
+                        if res_c.get("ok"):
+                            sincronizar_todo_desde_nube(mostrar_toast=False)
+                            st.session_state["flash_msg"] = ("success", f"🔒 Quincena **{q_a_cerrar}** congelada y protegida.")
+                            st.rerun()
+                        else:
+                            st.error(f"No se pudo congelar la quincena: {res_c.get('error')}")
+                else:
+                    st.info("Todas las quincenas cargadas en Prefactura ya se encuentran congeladas.")
+
+            with cc2:
+                if quinc_cerradas_dinamicas:
+                    q_a_reabrir = st.selectbox("Reabrir quincena congelada desde el panel:", quinc_cerradas_dinamicas, key="sel_q_reabrir")
+                    if st.button("🔓 Reabrir Quincena Seleccionada", use_container_width=True, key="btn_reabrir_q"):
+                        df_q_r = df_pref[df_pref["Quincena"].astype(str).str.strip() == q_a_reabrir].drop(columns=["_Mes"]).copy()
+                        df_q_r["Respuesta / Ajuste SERGEM"] = (
+                            df_q_r["Respuesta / Ajuste SERGEM"]
+                            .fillna("")
+                            .astype(str)
+                            .str.replace(SELLO_CIERRE_QUINCENA, "", regex=False)
+                            .str.strip()
+                        )
+                        aviso_r = st.empty()
+                        aviso_r.markdown(
+                            '<div class="login-loading-box">⏳ Reabriendo quincena en Google Sheets...</div>',
+                            unsafe_allow_html=True,
+                        )
+                        res_r = upsert_prefactura_nube(df_q_r, mode="audit_edit", usuario=st.session_state.auth["nombre"])
+                        aviso_r.empty()
+                        if res_r.get("ok"):
+                            sincronizar_todo_desde_nube(mostrar_toast=False)
+                            st.session_state["flash_msg"] = ("warning", f"🔓 Quincena **{q_a_reabrir}** reabierta para recálculo/edición.")
+                            st.rerun()
+                        else:
+                            st.error(f"No se pudo reabrir la quincena: {res_r.get('error')}")
+                else:
+                    st.caption("No hay quincenas cerradas dinámicamente pendientes de reapertura.")
 
 
 def render_tab_estadisticas_dias():
@@ -4238,8 +4409,14 @@ def render_tab_digitacion_rapida():
         if st.form_submit_button("💾 Guardar Turno", type="primary", use_container_width=True):
             persona = opciones_pers[sel_label]
             f_str = f_turno.strftime("%Y-%m-%d")
+            q_turno_adm = obtener_quincena_label(f_str)
             sede_adm = otra_sede_adm if sede_adm_sel == OPCION_OTRA_SEDE else sede_adm_sel
-            if sede_adm_sel == OPCION_OTRA_SEDE and not sede_adm:
+            if es_quincena_cerrada(q_turno_adm):
+                st.error(
+                    f"🔒 La quincena **{q_turno_adm}** está cerrada/congelada. "
+                    "No se pueden agregar nuevas marcaciones a cortes ya liquidados."
+                )
+            elif sede_adm_sel == OPCION_OTRA_SEDE and not sede_adm:
                 st.error("Por favor escribe el nombre de la sede o cliente en el campo correspondiente.")
             elif existe_turno_duplicado(
                 persona["Cédula"],
@@ -4304,8 +4481,9 @@ def render_tab_digitacion_rapida():
                     sincronizar_todo_desde_nube(mostrar_toast=False)
                     if est_adm == "Aprobado":
                         df_pref_auto = consolidar_desde_registros_aprobados()
-                        upsert_prefactura_nube(df_pref_auto, mode="recalc", usuario=st.session_state.auth["nombre"])
-                        sincronizar_todo_desde_nube(mostrar_toast=False)
+                        if not df_pref_auto.empty:
+                            upsert_prefactura_nube(df_pref_auto, mode="recalc", usuario=st.session_state.auth["nombre"])
+                            sincronizar_todo_desde_nube(mostrar_toast=False)
                     aviso.empty()
                     st.session_state["flash_msg"] = (
                         "success",
@@ -4352,9 +4530,12 @@ else:
             st.caption("🔴 Sin conexión con la base de datos")
 
         st.divider()
+        q_cerr_sb = sorted(obtener_quincenas_cerradas(), key=_clave_orden_quincena)
+        txt_cerr_sb = ", ".join(q_cerr_sb) if q_cerr_sb else "Ninguna"
         st.info(
             "⏱️ **Reglas vigentes:** Jornada base **7.0 h** (o **3.5 h** en media jornada AM/PM), "
-            "turno derecho, fechas exactas de novedades en Excel e **históricos protegidos**."
+            "turno derecho, fechas exactas de novedades en Excel e **históricos protegidos**.\n\n"
+            f"🔒 **Cortes congelados:** {txt_cerr_sb}"
         )
         st.caption("Desarrollado por **Gestión Logik**")
 
